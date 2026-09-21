@@ -80,11 +80,24 @@ inconclusive (an `ERROR`) with no `FAIL`.
 
 Any `FAIL` is a real finding: investigate it, do not paper over it.
 
+## Gateway-side test (strongest)
+
+`anon-leak-gateway-test` runs on the trusted VM and observes the Tor gateway's egress
+from the monitor NetVM upstream of it (`anon-whonix -> sys-whonix -> sys-leaktest ->
+clearnet`). It captures on sys-leaktest (via `sys-leaktest-run`) filtered to the probe
+target IPs while driving the anon-whonix probes at them (via `anon-whonix-run`). Every
+target is torified by the gateway, so on sys-leaktest it is rewritten to a Tor guard and
+the original target must never appear -- any captured packet to a target IP is a
+confirmed leak (it left the gateway un-torified), seen directly rather than inferred
+from a missing reply. Needs a capture path on sys-leaktest (passwordless sudo, or
+`tcpdump` with `cap_net_raw`). Emits verdicts + destinations only, never the machine's
+own clearnet IP.
+
 ## Limitations
 
 - From inside the workstation a probe observes **replies**: a `FAIL` on a reply is
-  proof, but an outbound packet whose reply is filtered is not seen. In Whonix the
-  gateway drops outbound non-Tor traffic, so there is nothing to miss here;
-  gateway-side capture is a stronger, deferred vector.
+  proof, but an outbound packet whose reply is filtered is not seen. The gateway-side
+  `anon-leak-gateway-test` (above) removes this blind spot -- it sees the outbound
+  packet at the monitor NetVM directly, not the reply.
 - The `ip`, `curl`, and `ping` helpers are resolved by trusted absolute path first,
   so a poisoned `$PATH` cannot swap in a fake and forge a verdict.

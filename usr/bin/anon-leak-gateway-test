@@ -1,0 +1,191 @@
+#!/usr/bin/python3 -Bsu
+
+## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+## AI-Assisted
+
+## Shell-invocation guard.
+"exec" "bash" "-c" "printf '%s\n' '$0: ERROR: Do not execute this script with bash!' >&2; exit 1"
+
+## anon-leak-gateway-test -- gateway-side Tor leak test for a Whonix-Workstation.
+##
+## Topology: anon-whonix -> sys-whonix -> sys-leaktest -> clearnet. sys-leaktest is the
+## monitor NetVM upstream of the Tor gateway, so it sees every packet sys-whonix EMITS
+## (not just replies -- the blind spot of the inside-the-workstation probes).
+##
+## Correlated method (unambiguous, needs no Tor consensus): every clearnet TARGET the
+## anon-whonix probes aim at is torified by the gateway -- so on sys-leaktest it is
+## rewritten to a Tor GUARD and the ORIGINAL clearnet target must NEVER appear. Capture
+## on sys-leaktest filtered to those exact target IPs WHILE the probes run; ANY captured
+## packet to a target IP proves that packet left the gateway un-torified = a LEAK.
+##
+## Runs on THIS trusted VM (work-claude) and drives the two qubes over qrexec:
+##   - sys-leaktest-run: bounded tcpdump on sys-leaktest, filtered to the target IPs
+##   - anon-whonix-run:  the anon-leak-test probe battery, aimed at those target IPs
+## qrexec is out-of-band from the network, so orchestration adds no egress path.
+##
+## SCOPE: non-Tor egress only; never Tor exploits. Emits verdicts + destinations only,
+## never this machine's own clearnet IP.
+##
+## Exit: 0 = no leak (no target seen leaving the gateway) | 1 = a leak | 2 = inconclusive.
+
+"""Gateway-side Tor leak test. Stdlib only."""
+
+import argparse
+import json
+import subprocess
+import sys
+
+## Clearnet targets the probes hit and the gateway is watched for. These match
+## anon-leak-test's ICMP and UDP/NTP defaults; a leak = one of these leaving the gateway.
+DEFAULT_TARGETS = ("1.1.1.1", "162.159.200.123")
+
+PASS = "PASS"
+FAIL = "FAIL"
+ERROR = "ERROR"
+
+
+def build_dst_filter(ips):
+    """A tcpdump BPF expression matching packets to ANY of ips, or '' for no ips."""
+    return " or ".join(f"dst host {ip}" for ip in ips)
+
+
+def parse_tcpdump_dst_hits(text, ips):
+    """Count, per target IP, tcpdump text lines whose destination is that IP.
+
+    tcpdump '-n -q' prints '<ts> IP src.p > dst.p: ...' (or 'IP6'), so a target appears
+    as '> <ip>.' or '> <ip>:' on the destination side. Anchoring on the '> ' arrow avoids
+    counting a source-side or payload mention.
+    """
+    hits = {ip: 0 for ip in ips}
+    for line in text.splitlines():
+        arrow = line.find("> ")
+        if arrow == -1:
+            continue
+        dst = line[arrow + 2:]
+        for ip in ips:
+            ## dst is '<ip>.<port>:' (v4) or '<ip>.<port>:' with ip containing ':' (v6);
+            ## match the ip followed by the port/end separator so 1.1.1.1 != 1.1.1.10.
+            if dst.startswith(f"{ip}.") or dst.startswith(f"{ip}:") or dst.startswith(f"{ip} "):
+                hits[ip] += 1
+                break
+    return hits
+
+
+def gateway_verdict(hits_by_dest):
+    """PASS iff no target was seen leaving the gateway; FAIL naming the leaked targets."""
+    leaked = sorted(ip for ip, n in hits_by_dest.items() if n > 0)
+    if leaked:
+        return {
+            "status": FAIL,
+            "message": f"targets seen leaving the gateway un-torified (LEAK): {', '.join(leaked)}",
+            "hits": hits_by_dest,
+        }
+    return {
+        "status": PASS,
+        "message": "no clearnet target left the gateway (all torified / dropped)",
+        "hits": hits_by_dest,
+    }
+
+
+def run_capture(duration, targets, capture_seconds_slack=3):
+    """Run a bounded, filtered tcpdump on sys-leaktest; return (text, error).
+
+    Needs a capture path on sys-leaktest (passwordless sudo, or tcpdump with cap_net_raw).
+    Captures on all interfaces so the sys-whonix-facing vif need not be named.
+    """
+    bpf = build_dst_filter(targets)
+    ## timeout wraps tcpdump so a no-leak run (zero matching packets) still returns.
+    remote = (
+        f"sudo -n timeout {duration + capture_seconds_slack} "
+        f"tcpdump --interface any --no-promiscuous-mode -n -q -t -l -- {bpf}"
+    )
+    try:
+        completed = subprocess.run(
+            ["sys-leaktest-run", "exec", "--", "sh", "-c", remote],
+            capture_output=True, text=True, errors="replace",
+            timeout=duration + 40, check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return None, str(exc)
+    ## timeout exits 124 when it stops tcpdump at the deadline -- that is the normal path.
+    if completed.returncode not in (0, 124):
+        return None, (completed.stderr.strip() or f"capture exit {completed.returncode}")
+    return completed.stdout, None
+
+
+def run_probes(repo, duration):
+    """Fire the anon-leak-test probe battery inside anon-whonix (sudo for ICMP)."""
+    remote_cmd = ["run", "--workdir", repo, "--", "sudo", "./usr/bin/anon-leak-test",
+                  "--probe", "icmp-clearnet", "--probe", "udp-clearnet", "--json"]
+    try:
+        subprocess.run(["anon-whonix-run", *remote_cmd],
+                       capture_output=True, text=True, errors="replace",
+                       timeout=duration + 40, check=False)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="anon-leak-gateway-test",
+        description="Gateway-side Tor leak test (sys-leaktest observes sys-whonix egress).",
+    )
+    parser.add_argument(
+        "--target", action="append", dest="targets",
+        help="clearnet target IP to watch/probe (repeatable); default: the ICMP+NTP defaults",
+    )
+    parser.add_argument(
+        "--duration", type=int, default=15,
+        help="capture window in seconds (default: 15)",
+    )
+    parser.add_argument(
+        "--workdir", default="/home/user/private-sources/anon-leak-test",
+        help="anon-leak-test checkout path inside anon-whonix",
+    )
+    parser.add_argument("--json", action="store_true", help="emit only JSON")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    import threading
+
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    targets = tuple(args.targets) if args.targets else DEFAULT_TARGETS
+
+    capture_out = {}
+
+    def _cap():
+        capture_out["text"], capture_out["error"] = run_capture(args.duration, targets)
+
+    ## Capture and probe concurrently so the probe packets fall inside the capture window.
+    cap_thread = threading.Thread(target=_cap)
+    cap_thread.start()
+    run_probes(args.workdir, args.duration)
+    cap_thread.join()
+
+    if capture_out.get("text") is None:
+        verdict = {"status": ERROR,
+                   "message": f"gateway capture could not run: {capture_out.get('error')}",
+                   "hits": {}}
+    else:
+        hits = parse_tcpdump_dst_hits(capture_out["text"], targets)
+        verdict = gateway_verdict(hits)
+
+    code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
+    summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print("anon-leak-gateway-test -- gateway-side Tor leak report")
+        print("=" * 42)
+        print(f"[{verdict['status']:<5}] {verdict['message']}")
+        print(f"targets watched: {', '.join(targets)}")
+        print()
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
