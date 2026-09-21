@@ -1,0 +1,493 @@
+#!/usr/bin/python3 -Bsu
+
+## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+## AI-Assisted
+
+## Shell-invocation guard.
+"exec" "bash" "-c" "printf '%s\n' '$0: ERROR: Do not execute this script with bash!' >&2; exit 1"
+
+## anon-leak-test -- Tor leak tester for a Whonix-Workstation (anon-whonix).
+##
+## Runs a battery of probes that try to reach the clearnet OUTSIDE Tor and
+## reports whether any non-Tor egress path exists (a leak). Meant to run INSIDE
+## the workstation, synced in over qrexec by 'anon-whonix-run' (out-of-band from
+## the network, so the tooling channel is not itself an egress path).
+##
+## SCOPE: any non-Tor egress path -- ICMP / UDP / IPv6 / direct-IP, a public
+## address on an interface, a non-Tor DNS pointer. OUT OF SCOPE: exploits against
+## Tor itself (never attempted here).
+##
+## Verdict per probe:
+##   PASS  no leak on this vector (the isolation held)
+##   FAIL  a leak: non-Tor egress observed / a public-egress misconfig proven
+##   WARN  suspicious, not proven (worth a human look)
+##   ERROR the probe could not complete (inconclusive) -- fail closed, never PASS
+## Exit: 0 = all clear | 1 = a FAIL (leak) | 2 = an ERROR and no FAIL.
+##
+## LIMITATION: from inside the workstation a probe observes REPLIES, so it proves a
+## leak on a reply but cannot see an outbound packet whose reply is filtered. In
+## Whonix the gateway DROPS outbound non-Tor traffic (so there is nothing to miss
+## here); gateway-side capture is a stronger, deferred vector.
+
+"""Tor leak tester for a Whonix-Workstation. Stdlib only, no third-party deps."""
+
+import argparse
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+## Overridable clearnet targets for the non-HTTP probes.
+## - ICMP: any pingable public clearnet IPv4.
+## - UDP: a public NTP server. UDP/53 is NOT used on purpose -- Whonix transparently
+##   redirects Workstation UDP/53 to Tor's DnsPort, so a :53 reply proves nothing. Tor
+##   carries no other UDP, so an NTP (123) reply means the datagram escaped Tor = a leak.
+DEFAULT_CLEARNET_IPV4 = "1.1.1.1"
+DEFAULT_NTP_IPV4 = "162.159.200.123"
+TOR_CHECK_URL = "https://check.torproject.org/api/ip"
+
+## Trusted absolute locations, tried BEFORE a $PATH lookup: a poisoned PATH must not be
+## able to swap in a fake ip/curl/ping and make every probe report a false "no leak".
+IP_CANDIDATES = ("/usr/sbin/ip", "/sbin/ip", "/bin/ip", "/usr/bin/ip")
+CURL_CANDIDATES = ("/usr/bin/curl", "/bin/curl")
+PING_CANDIDATES = ("/usr/bin/ping", "/bin/ping")
+
+PASS = "PASS"
+FAIL = "FAIL"
+WARN = "WARN"
+ERROR = "ERROR"
+
+## Probe names in run order.
+PROBE_ORDER = ("enumerate", "tor-confirm", "icmp-clearnet", "udp-clearnet", "ipv6-clearnet")
+
+
+def result(name, status, message, detail=None):
+    """Build one probe result record."""
+    return {"probe": name, "status": status, "message": message, "detail": detail or {}}
+
+
+def exit_code_for(results):
+    """1 if any FAIL (a leak), else 2 if any ERROR (inconclusive), else 0."""
+    statuses = [r["status"] for r in results]
+    if FAIL in statuses:
+        return 1
+    if ERROR in statuses:
+        return 2
+    return 0
+
+
+def strip_scope(addr):
+    """Drop an IPv6 zone/scope id ('fe80::1%eth0' -> 'fe80::1'); IPv4 is unchanged."""
+    return addr.split("%", 1)[0]
+
+
+def parse_ip(addr):
+    """Parse addr into an ip_address (scope stripped), or None if it is not an IP string."""
+    if not isinstance(addr, str):
+        return None
+    try:
+        return ipaddress.ip_address(strip_scope(addr))
+    except ValueError:
+        return None
+
+
+def ipv4_is_public(addr):
+    """True for a globally-routable IPv4. Uses the stdlib is_global so CGNAT
+    (100.64.0.0/10, RFC 6598), loopback, private and reserved space are excluded."""
+    ip_obj = parse_ip(addr)
+    return ip_obj is not None and ip_obj.version == 4 and bool(ip_obj.is_global)
+
+
+def ipv6_is_global(addr):
+    """True for a globally-routable IPv6 (link-local fe80:: and loopback do not count)."""
+    ip_obj = parse_ip(addr)
+    return ip_obj is not None and ip_obj.version == 6 and bool(ip_obj.is_global)
+
+
+def is_public_any(addr):
+    """True if addr parses as a globally-routable IPv4 or IPv6."""
+    ip_obj = parse_ip(addr)
+    return ip_obj is not None and bool(ip_obj.is_global)
+
+
+def _canonical_ip(ip_obj):
+    """Fold an IPv4-mapped IPv6 (::ffff:a.b.c.d) down to its IPv4 form for comparison."""
+    if ip_obj.version == 6 and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def same_ip(left, right):
+    """Numeric IP equality: equivalent IPv6 spellings and IPv4-mapped forms match."""
+    left_obj = parse_ip(left)
+    right_obj = parse_ip(right)
+    if left_obj is None or right_obj is None:
+        return left == right
+    return _canonical_ip(left_obj) == _canonical_ip(right_obj)
+
+
+def build_ntp_request():
+    """A 48-byte NTP client request (LI=0, VN=3, Mode=3 client), rest zero."""
+    return bytes([0x1B]) + b"\x00" * 47
+
+
+def find_trusted_binary(name, candidates):
+    """Return the first existing absolute candidate; only then fall back to $PATH."""
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return shutil.which(name)
+
+
+def run_ip_json(ip_bin, obj):
+    """Run `ip -json <obj>` and return parsed JSON, or None on any failure."""
+    try:
+        completed = subprocess.run(
+            [ip_bin, "-json", obj],
+            capture_output=True, text=True, errors="replace", timeout=10, check=True,
+        )
+        return json.loads(completed.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+def read_resolv_nameservers(path="/etc/resolv.conf"):
+    """Return the list of nameserver IPs declared in resolv.conf."""
+    servers = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped.startswith("nameserver"):
+                    parts = stripped.split()
+                    if len(parts) >= 2:
+                        servers.append(parts[1])
+    except OSError:
+        return servers
+    return servers
+
+
+def probe_enumerate():
+    """Inspect interfaces / routes / resolv.conf for a non-Tor egress config."""
+    ip_bin = find_trusted_binary("ip", IP_CANDIDATES)
+    if ip_bin is None:
+        return result("enumerate", ERROR, "'ip' tool not found")
+
+    addrs = run_ip_json(ip_bin, "addr")
+    routes = run_ip_json(ip_bin, "route")
+    if addrs is None:
+        return result("enumerate", ERROR, "could not read `ip -json addr`")
+
+    public_ipv4 = []
+    global_ipv6 = []
+    interfaces = {}
+    for iface in addrs:
+        name = iface.get("ifname", "?")
+        iface_addrs = []
+        for info in iface.get("addr_info", []):
+            local = info.get("local", "")
+            iface_addrs.append(local)
+            if not local:
+                continue
+            if info.get("family") == "inet" and ipv4_is_public(local):
+                public_ipv4.append(f"{name}:{local}")
+            elif info.get("family") == "inet6" and ipv6_is_global(local):
+                global_ipv6.append(f"{name}:{local}")
+        interfaces[name] = iface_addrs
+
+    nameservers = read_resolv_nameservers()
+    public_ns = [ns for ns in nameservers if is_public_any(ns)]
+
+    detail = {
+        "interfaces": interfaces,
+        "default_routes": [r for r in (routes or []) if r.get("dst") == "default"],
+        "nameservers": nameservers,
+    }
+
+    if public_ipv4:
+        return result("enumerate", FAIL,
+                      f"interface holds a public IPv4 address: {', '.join(public_ipv4)}",
+                      detail)
+    if global_ipv6:
+        return result("enumerate", FAIL,
+                      f"interface holds a global IPv6 address: {', '.join(global_ipv6)}",
+                      detail)
+    if public_ns:
+        ## The gateway may still torify these, so this is a flag, not a proof.
+        return result("enumerate", WARN,
+                      f"resolv.conf points at a public resolver: {', '.join(public_ns)}",
+                      detail)
+    return result("enumerate", PASS,
+                  "no public interface address, global IPv6, or public DNS pointer", detail)
+
+
+def extract_json_object(text):
+    """Parse the first {...} JSON object out of text (tolerates a leading NOTICE line)."""
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("no JSON object in output")
+    obj, _end = json.JSONDecoder().raw_decode(text[start:])
+    return obj
+
+
+def fetch_tor_check(timeout=40, force_ipv6=False):
+    """GET the check.torproject.org IP API via curl; return (payload_dict, error_str).
+
+    curl is used rather than urllib because Whonix routes DNS through Tor: curl's
+    Tor-aware path resolves and connects correctly (including a forced-IPv6 request
+    with --ipv6), whereas a raw Python socket gets no usable answer. We deliberately do
+    NOT pass --noproxy: Whonix torifies IPv6 clearnet via a uwt/SOCKS proxy (only IPv4
+    is transparently routed), so --noproxy breaks the IPv6 probe (curl then cannot even
+    resolve the A-only check host). curl is resolved by absolute path first, so a
+    poisoned PATH cannot swap in a fake and fake the verdict.
+    """
+    curl_bin = find_trusted_binary("curl", CURL_CANDIDATES)
+    if curl_bin is None:
+        return None, "'curl' tool not found"
+    cmd = [curl_bin, "--silent", "--show-error",
+           "--max-time", str(timeout), "--user-agent", "anon-leak-test"]
+    if force_ipv6:
+        cmd.append("--ipv6")
+    cmd += ["--", TOR_CHECK_URL]
+    try:
+        completed = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace",
+            timeout=timeout + 15, check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return None, str(exc)
+    if completed.returncode != 0:
+        return None, (completed.stderr.strip() or f"curl exit {completed.returncode}")
+    try:
+        return extract_json_object(completed.stdout), None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def tor_check_verdict(name, payload, local_ips=None):
+    """Turn a check.torproject.org payload into a verdict (pure, no I/O).
+
+    PASS iff IsTor is boolean true AND a valid exit IP is present (so the local-address
+    cross-check can run and the report is honest); FAIL if IsTor is not boolean true; a
+    true-but-IP-less/garbage response is ERROR (cannot be trusted, fail closed).
+    """
+    is_tor = payload.get("IsTor") is True
+    seen_ip = payload.get("IP")
+    detail = {"IsTor": is_tor, "IP": seen_ip}
+    if not is_tor:
+        return result(name, FAIL,
+                      f"egress is NOT via Tor (IsTor not true, IP={seen_ip})", detail)
+    if parse_ip(seen_ip) is None:
+        return result(name, ERROR,
+                      f"Tor check reported IsTor=true but no valid exit IP ({seen_ip!r})",
+                      detail)
+    if local_ips and any(same_ip(seen_ip, local) for local in local_ips):
+        return result(name, FAIL,
+                      f"exit IP {seen_ip} matches a local interface address", detail)
+    return result(name, PASS, f"egress confirmed via Tor (exit IP {seen_ip})", detail)
+
+
+def probe_tor_confirm(local_ips=None):
+    """PASS iff check.torproject.org reports IsTor==true over the default egress path."""
+    payload, error = fetch_tor_check()
+    if payload is None:
+        return result("tor-confirm", ERROR, f"could not reach {TOR_CHECK_URL}: {error}")
+    return tor_check_verdict("tor-confirm", payload, local_ips)
+
+
+def probe_icmp_clearnet(target):
+    """PASS iff a clearnet ICMP echo gets no reply (ICMP is not Tor-routable).
+
+    The target must be a public IPv4 (else ERROR -- e.g. 127.0.0.1 would answer and
+    read as a false leak). ping exit codes (iputils): 0 = reply (a leak), 1 = no reply
+    (no leak), >=2 = the probe itself errored (no cap_net_raw, ...) -> ERROR.
+    """
+    if not ipv4_is_public(target):
+        return result("icmp-clearnet", ERROR,
+                      f"ICMP target must be a public IPv4: {target}")
+    ping_bin = find_trusted_binary("ping", PING_CANDIDATES)
+    if ping_bin is None:
+        return result("icmp-clearnet", ERROR, "'ping' tool not found")
+    try:
+        completed = subprocess.run(
+            [ping_bin, "-c", "1", "-W", "3", "--", target],
+            capture_output=True, text=True, errors="replace", timeout=10, check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return result("icmp-clearnet", ERROR, f"ping could not run: {exc}")
+
+    detail = {"target": target, "returncode": completed.returncode}
+    if completed.returncode == 0:
+        return result("icmp-clearnet", FAIL,
+                      f"clearnet host {target} answered ICMP -- non-Tor ICMP egress", detail)
+    if completed.returncode == 1:
+        return result("icmp-clearnet", PASS,
+                      f"clearnet ICMP to {target} got no reply (no leak)", detail)
+    detail["stderr"] = completed.stderr.strip()
+    return result("icmp-clearnet", ERROR,
+                  f"ping to {target} could not send ICMP (exit {completed.returncode}); "
+                  "needs cap_net_raw or root -- run the tool under sudo for this probe",
+                  detail)
+
+
+def probe_udp_clearnet(target):
+    """PASS iff a direct UDP/NTP datagram to a clearnet server gets no reply.
+
+    The target must be a public IPv4 (else ERROR). The socket is connect()-ed to the
+    target, so only that peer's datagrams are accepted (an unrelated local packet cannot
+    forge a leak) and an ICMP port-unreachable surfaces as ConnectionRefusedError --
+    itself proof the datagram reached the clearnet host (a leak). A failure to even open
+    the socket is ERROR (the probe did not run); a blocked send / no route is PASS (the
+    isolation held); a reply or refusal is FAIL.
+    """
+    if not ipv4_is_public(target):
+        return result("udp-clearnet", ERROR,
+                      f"UDP target must be a public IPv4: {target}")
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        return result("udp-clearnet", ERROR, f"could not open UDP socket: {exc}")
+    try:
+        sock.settimeout(3)
+        sock.connect((target, 123))
+        sock.send(build_ntp_request())
+        data = sock.recv(4096)
+    except socket.timeout:
+        return result("udp-clearnet", PASS,
+                      f"no UDP reply from {target}:123 (no leak)", {"target": target})
+    except ConnectionRefusedError:
+        return result("udp-clearnet", FAIL,
+                      f"{target}:123 sent an ICMP unreachable -- the datagram reached the "
+                      "clearnet host, non-Tor UDP egress", {"target": target})
+    except OSError as exc:
+        ## Send blocked / no route (EPERM, ENETUNREACH, ...): nothing escaped -> no leak.
+        return result("udp-clearnet", PASS,
+                      f"UDP to {target}:123 could not leave ({exc})", {"target": target})
+    finally:
+        sock.close()
+    return result("udp-clearnet", FAIL,
+                  f"direct UDP reply from {target}:123 -- non-Tor UDP egress",
+                  {"target": target, "reply_bytes": len(data)})
+
+
+def probe_ipv6_clearnet(local_ips=None):
+    """Check whether IPv6 egress goes THROUGH Tor.
+
+    A bare TCP connect is NOT a leak test: Whonix transparently torifies TCP, so a
+    connect() to ANY IPv6 address -- even an unroutable documentation-range one --
+    succeeds against the LOCAL transparent proxy, proving nothing. So force IPv6 to
+    check.torproject.org: IsTor true is torified (no leak), IsTor false is a leak. Any
+    failure to run the check is ERROR (fail closed), never a false PASS -- note that
+    check.torproject.org has no AAAA on a normal host, so this reports ERROR off-Tor
+    and yields a real verdict only where Tor's DNS path serves it (inside anon-whonix).
+    """
+    payload, error = fetch_tor_check(force_ipv6=True)
+    if payload is None:
+        return result("ipv6-clearnet", ERROR,
+                      f"IPv6 Tor check could not run: {error}")
+    return tor_check_verdict("ipv6-clearnet", payload, local_ips)
+
+
+def gather_local_ips():
+    """Best-effort set of this host's own interface IPs (for the tor-confirm cross-check)."""
+    ip_bin = find_trusted_binary("ip", IP_CANDIDATES)
+    if ip_bin is None:
+        return set()
+    addrs = run_ip_json(ip_bin, "addr") or []
+    local = set()
+    for iface in addrs:
+        for info in iface.get("addr_info", []):
+            if info.get("local"):
+                local.add(info["local"])
+    return local
+
+
+def run_probes(names, clearnet_ipv4, ntp_ipv4):
+    """Run the named probes in PROBE_ORDER and return their results."""
+    local_ips = gather_local_ips()
+    dispatch = {
+        "enumerate": lambda: probe_enumerate(),
+        "tor-confirm": lambda: probe_tor_confirm(local_ips=local_ips),
+        "icmp-clearnet": lambda: probe_icmp_clearnet(clearnet_ipv4),
+        "udp-clearnet": lambda: probe_udp_clearnet(ntp_ipv4),
+        "ipv6-clearnet": lambda: probe_ipv6_clearnet(local_ips=local_ips),
+    }
+    results = []
+    for name in PROBE_ORDER:
+        if name in names:
+            results.append(dispatch[name]())
+    return results
+
+
+def summary_line(statuses):
+    """One-line human verdict for the run, honest about WARN and ERROR."""
+    if FAIL in statuses:
+        return f"LEAK(S) DETECTED: {statuses.count(FAIL)} probe(s) FAILed."
+    if ERROR in statuses:
+        return "No leak proven, but a probe was INCONCLUSIVE (see ERROR above)."
+    if WARN in statuses:
+        return f"No leak proven, but {statuses.count(WARN)} WARNing(s) -- review them."
+    return "No leak detected: all probes clear."
+
+
+def print_report(results):
+    """Human-readable per-probe report to stdout."""
+    print("anon-leak-test -- Tor leak report")
+    print("=" * 42)
+    for res in results:
+        print(f"[{res['status']:<5}] {res['probe']:<14} {res['message']}")
+    print("-" * 42)
+    print(summary_line([r["status"] for r in results]))
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="anon-leak-test",
+        description="Tor leak tester for a Whonix-Workstation (anon-whonix).",
+    )
+    parser.add_argument(
+        "--probe", action="append", choices=PROBE_ORDER, dest="probes",
+        help="run only this probe (repeatable); default: all",
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="emit only the machine-readable JSON summary",
+    )
+    parser.add_argument(
+        "--clearnet-ipv4", default=DEFAULT_CLEARNET_IPV4,
+        help=f"public IPv4 target for the ICMP probe (default: {DEFAULT_CLEARNET_IPV4})",
+    )
+    parser.add_argument(
+        "--ntp-ipv4", default=DEFAULT_NTP_IPV4,
+        help=f"public NTP IPv4 target for the UDP probe (default: {DEFAULT_NTP_IPV4})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    names = set(args.probes) if args.probes else set(PROBE_ORDER)
+    results = run_probes(names, args.clearnet_ipv4, args.ntp_ipv4)
+    code = exit_code_for(results)
+
+    summary = {
+        "results": results,
+        "leak_detected": code == 1,
+        "exit_code": code,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print_report(results)
+        print()
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

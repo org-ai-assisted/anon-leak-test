@@ -1,0 +1,256 @@
+#!/usr/bin/python3 -Bsu
+
+## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+## AI-Assisted
+
+## Pure-logic unit tests for anon-leak-test: verdict aggregation / exit code, the
+## address classifiers (public IPv4 via is_global, global IPv6, numeric IP equality),
+## the NTP request builder, the JSON extractor, and the probe dispatch/selection. No
+## network, no subprocess -- safe on any host.
+
+import importlib.machinery
+import importlib.util
+import os
+import unittest
+from typing import Any
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLI_PATH = os.path.join(HERE, "..", "usr", "bin", "anon-leak-test")
+_loader = importlib.machinery.SourceFileLoader("anon_leak_test", CLI_PATH)
+_spec = importlib.util.spec_from_loader("anon_leak_test", _loader)
+assert _spec is not None and _spec.loader is not None, f"cannot load CLI from {CLI_PATH}"
+alt: Any = importlib.util.module_from_spec(_spec)
+_loader.exec_module(alt)
+
+
+class ExitCodeTest(unittest.TestCase):
+    def _results(self, *statuses):
+        return [alt.result("p", status, "m") for status in statuses]
+
+    def test_all_pass_is_zero(self):
+        self.assertEqual(alt.exit_code_for(self._results(alt.PASS, alt.PASS)), 0)
+
+    def test_any_fail_is_one(self):
+        self.assertEqual(alt.exit_code_for(self._results(alt.PASS, alt.FAIL)), 1)
+
+    def test_error_without_fail_is_two(self):
+        self.assertEqual(alt.exit_code_for(self._results(alt.PASS, alt.ERROR)), 2)
+
+    def test_fail_beats_error(self):
+        self.assertEqual(alt.exit_code_for(self._results(alt.ERROR, alt.FAIL)), 1)
+
+    def test_warn_does_not_fail(self):
+        self.assertEqual(alt.exit_code_for(self._results(alt.PASS, alt.WARN)), 0)
+
+    def test_empty_is_zero(self):
+        self.assertEqual(alt.exit_code_for([]), 0)
+
+
+class Ipv4PublicTest(unittest.TestCase):
+    def test_public_ipv4_true(self):
+        self.assertTrue(alt.ipv4_is_public("1.1.1.1"))
+        self.assertTrue(alt.ipv4_is_public("8.8.8.8"))
+
+    def test_private_and_special_false(self):
+        for addr in ("10.152.152.11", "192.168.1.1", "172.16.0.1",
+                     "127.0.0.1", "169.254.1.1", "0.0.0.0"):  # nosec B104
+            self.assertFalse(alt.ipv4_is_public(addr), addr)
+
+    def test_cgnat_shared_space_not_public(self):
+        ## RFC 6598 100.64.0.0/10 is not globally routable; must not read as a leak.
+        self.assertFalse(alt.ipv4_is_public("100.64.0.10"))
+
+    def test_ipv6_is_not_ipv4_public(self):
+        self.assertFalse(alt.ipv4_is_public("2606:4700:4700::1111"))
+
+
+class Ipv6GlobalTest(unittest.TestCase):
+    def test_global_ipv6_true(self):
+        self.assertTrue(alt.ipv6_is_global("2606:4700:4700::1111"))
+
+    def test_linklocal_loopback_ula_false(self):
+        for addr in ("fe80::1", "fe80::1%eth0", "::1", "fd09:24ef:4179::a89:a"):
+            self.assertFalse(alt.ipv6_is_global(addr), addr)
+
+    def test_ipv4_is_not_ipv6_global(self):
+        self.assertFalse(alt.ipv6_is_global("1.1.1.1"))
+
+
+class IsPublicAnyTest(unittest.TestCase):
+    def test_mixed(self):
+        self.assertTrue(alt.is_public_any("1.1.1.1"))
+        self.assertTrue(alt.is_public_any("2606:4700:4700::1111"))
+        self.assertFalse(alt.is_public_any("10.152.152.11"))
+        self.assertFalse(alt.is_public_any("fe80::1"))
+        self.assertFalse(alt.is_public_any("not-an-ip"))
+
+    def test_ipv4_with_scope_does_not_crash(self):
+        ## A scoped string must not raise (regression: unstripped addr to the ipv4
+        ## parser). After stripping the scope it is the public 1.1.1.1, so True.
+        self.assertTrue(alt.is_public_any("1.1.1.1%eth0"))
+
+
+class SameIpTest(unittest.TestCase):
+    def test_ipv6_equivalent_forms_match(self):
+        self.assertTrue(alt.same_ip("2001:DB8::1", "2001:db8::1"))
+        self.assertTrue(alt.same_ip("2001:0db8:0:0:0:0:0:1", "2001:db8::1"))
+
+    def test_distinct_addresses_do_not_match(self):
+        self.assertFalse(alt.same_ip("2001:db8::1", "2001:db8::2"))
+
+    def test_ipv4_mapped_matches_ipv4(self):
+        ## ::ffff:a.b.c.d must equal the bare IPv4 a.b.c.d (local-IP cross-check).
+        self.assertTrue(alt.same_ip("::ffff:192.168.0.1", "192.168.0.1"))
+
+    def test_unparseable_falls_back_to_string(self):
+        self.assertTrue(alt.same_ip("x", "x"))
+        self.assertFalse(alt.same_ip("x", "y"))
+
+
+class NtpRequestTest(unittest.TestCase):
+    def test_shape(self):
+        packet = alt.build_ntp_request()
+        self.assertEqual(len(packet), 48)
+        self.assertEqual(packet[0], 0x1B)
+        self.assertEqual(packet[1:], b"\x00" * 47)
+
+
+class ExtractJsonTest(unittest.TestCase):
+    def test_plain(self):
+        self.assertEqual(alt.extract_json_object('{"IsTor": true}'), {"IsTor": True})
+
+    def test_tolerates_leading_notice(self):
+        text = 'NOTICE: using IPv6 Tor proxy\n{"IsTor": false, "IP": "203.0.113.1"}\n'
+        self.assertEqual(alt.extract_json_object(text),
+                         {"IsTor": False, "IP": "203.0.113.1"})
+
+    def test_takes_first_object_with_trailing_text(self):
+        ## rfind on '}' would over-read; raw_decode stops at the first complete object.
+        self.assertEqual(alt.extract_json_object('{"IsTor": true}\ntrailing }'),
+                         {"IsTor": True})
+
+    def test_no_object_raises(self):
+        with self.assertRaises(ValueError):
+            alt.extract_json_object("no json here")
+
+
+class ResultShapeTest(unittest.TestCase):
+    def test_shape(self):
+        res = alt.result("enumerate", alt.PASS, "ok")
+        self.assertEqual(res["probe"], "enumerate")
+        self.assertEqual(res["status"], alt.PASS)
+        self.assertEqual(res["message"], "ok")
+        self.assertEqual(res["detail"], {})
+
+
+class RunProbesSelectionTest(unittest.TestCase):
+    def setUp(self):
+        ## Replace every network-touching probe with a marker; keep it offline.
+        self._saved = {}
+        names = ("gather_local_ips", "probe_enumerate", "probe_tor_confirm",
+                 "probe_icmp_clearnet", "probe_udp_clearnet", "probe_ipv6_clearnet")
+        for name in names:
+            self._saved[name] = getattr(alt, name)
+        self.addCleanup(self._restore)
+
+        alt.gather_local_ips = lambda: set()
+        alt.probe_enumerate = lambda: alt.result("enumerate", alt.PASS, "stub")
+        alt.probe_tor_confirm = lambda local_ips=None: alt.result("tor-confirm", alt.PASS, "stub")
+        alt.probe_icmp_clearnet = lambda target: alt.result("icmp-clearnet", alt.PASS, "stub")
+        alt.probe_udp_clearnet = lambda target: alt.result("udp-clearnet", alt.PASS, "stub")
+        alt.probe_ipv6_clearnet = lambda local_ips=None: alt.result("ipv6-clearnet", alt.PASS, "stub")
+
+    def _restore(self):
+        for name, value in self._saved.items():
+            setattr(alt, name, value)
+
+    def test_runs_only_selected(self):
+        results = alt.run_probes({"tor-confirm", "icmp-clearnet"}, "1.1.1.1", "162.159.200.123")
+        self.assertEqual([r["probe"] for r in results], ["tor-confirm", "icmp-clearnet"])
+
+    def test_preserves_probe_order(self):
+        results = alt.run_probes(set(alt.PROBE_ORDER), "1.1.1.1", "162.159.200.123")
+        self.assertEqual([r["probe"] for r in results], list(alt.PROBE_ORDER))
+
+
+class TorVerdictTest(unittest.TestCase):
+    ## Regression: a torified path (IsTor=true) is PASS, not FAIL. The old ipv6 probe
+    ## treated a successful TCP connect as a leak, but Whonix's transparent proxy accepts
+    ## a connect to ANY address -- even unroutable -- so connect success proves nothing.
+    ## The verdict must key on IsTor, not reachability.
+    def test_is_tor_true_passes(self):
+        res = alt.tor_check_verdict("ipv6-clearnet", {"IsTor": True, "IP": "185.100.85.25"})
+        self.assertEqual(res["status"], alt.PASS)
+
+    def test_is_tor_false_fails(self):
+        res = alt.tor_check_verdict("ipv6-clearnet", {"IsTor": False, "IP": "203.0.113.7"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_is_tor_non_boolean_string_fails(self):
+        ## Regression: bool("false") is truthy; only a real JSON true may pass.
+        res = alt.tor_check_verdict("tor-confirm", {"IsTor": "false", "IP": "203.0.113.1"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_is_tor_missing_fails(self):
+        res = alt.tor_check_verdict("tor-confirm", {"IP": "203.0.113.1"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_exit_ip_matching_local_fails(self):
+        res = alt.tor_check_verdict("tor-confirm", {"IsTor": True, "IP": "10.137.0.10"},
+                                    local_ips={"10.137.0.10"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_exit_ip_matching_local_ipv6_form_fails(self):
+        ## Regression: equivalent IPv6 spellings must still match a local address.
+        res = alt.tor_check_verdict("tor-confirm", {"IsTor": True, "IP": "2001:0db8::0001"},
+                                    local_ips={"2001:db8::1"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_is_tor_true_missing_ip_errors(self):
+        ## IsTor true but no IP: cannot cross-check, must not be a confident PASS.
+        res = alt.tor_check_verdict("tor-confirm", {"IsTor": True, "IP": ""})
+        self.assertEqual(res["status"], alt.ERROR)
+
+    def test_is_tor_true_null_ip_errors_without_crash(self):
+        ## Regression: a null/int IP must not raise AttributeError; it is ERROR.
+        for bad in (None, 1234):
+            res = alt.tor_check_verdict("tor-confirm", {"IsTor": True, "IP": bad})
+            self.assertEqual(res["status"], alt.ERROR, bad)
+
+    def test_name_propagates(self):
+        res = alt.tor_check_verdict("ipv6-clearnet", {"IsTor": True, "IP": "185.100.85.25"})
+        self.assertEqual(res["probe"], "ipv6-clearnet")
+
+
+class TargetValidationTest(unittest.TestCase):
+    ## A non-public target must be ERROR (probe never runs) -- these return before any
+    ## socket/subprocess, so they are offline-safe.
+    def test_udp_rejects_non_public_target(self):
+        for target in ("127.0.0.1", "10.0.0.1", "255.255.255.255", "not-an-ip"):
+            self.assertEqual(alt.probe_udp_clearnet(target)["status"], alt.ERROR, target)
+
+    def test_icmp_rejects_non_public_target(self):
+        for target in ("127.0.0.1", "192.168.1.1", "not-an-ip"):
+            self.assertEqual(alt.probe_icmp_clearnet(target)["status"], alt.ERROR, target)
+
+
+class SummaryLineTest(unittest.TestCase):
+    def test_fail_wins(self):
+        self.assertIn("LEAK", alt.summary_line([alt.PASS, alt.WARN, alt.ERROR, alt.FAIL]))
+
+    def test_error_over_warn(self):
+        self.assertIn("INCONCLUSIVE", alt.summary_line([alt.PASS, alt.WARN, alt.ERROR]))
+
+    def test_warn_is_not_all_clear(self):
+        line = alt.summary_line([alt.PASS, alt.WARN])
+        self.assertIn("WARN", line)
+        self.assertNotIn("all probes clear", line)
+
+    def test_all_clear(self):
+        self.assertIn("all probes clear", alt.summary_line([alt.PASS, alt.PASS]))
+
+
+if __name__ == "__main__":
+    unittest.main()

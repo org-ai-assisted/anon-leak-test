@@ -1,0 +1,33 @@
+## Copyright (C) 2026 - 2026 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+Source: anon-leak-test
+Section: misc
+Priority: optional
+Maintainer: Patrick Schleizer <adrelanos@kicksecure.com>
+Build-Depends: debhelper (>= 13), debhelper-compat (= 13)
+Homepage: https://github.com/org-ai-assisted/anon-leak-test
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: anon-leak-test
+Architecture: all
+## Runtime tools the CLI shells out to. Depends, not Recommends, so a
+## --no-install-recommends install still has them.
+##   python3   -- the CLI interpreter
+##   iproute2  -- `ip` (interface / route enumeration)
+##   iputils-ping -- `ping` (ICMP-egress probe)
+##   curl      -- Tor-aware HTTP client for the check.torproject.org probes
+Depends: python3,
+ iproute2,
+ iputils-ping,
+ curl,
+ ${misc:Depends}
+Description: Tor leak tester for a Whonix-Workstation
+ Runs a battery of probes that try to reach the clearnet outside Tor from
+ inside a Whonix-Workstation (anon-whonix) and reports whether any non-Tor
+ egress path exists: a public interface address or DNS pointer, an ICMP echo,
+ a direct UDP/NTP datagram, or IPv6 egress that does not exit via Tor.
+ .
+ Exploits against Tor itself are out of scope; the tool only exercises
+ alternative, non-Tor egress paths. It uses the Python standard library only.

@@ -1,0 +1,12 @@
+# Local machine state / secrets -- never commit.
+__pycache__/
+*.pyc
+*.pyo
+*.token
+token
+*.key
+*.apikey
+.env
+# Probe run artifacts, if written locally.
+*.jsonl
+results/
