@@ -110,6 +110,11 @@ class DurationValidationTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gw.parse_args(["--duration", "0"])
 
+    def test_short_duration_rejected(self):
+        ## below the emit-phase floor, the probes could fire after the window closes.
+        with self.assertRaises(SystemExit):
+            gw.parse_args(["--duration", "3"])
+
     def test_valid_duration_ok(self):
         self.assertEqual(gw.parse_args(["--duration", "20"]).duration, 20)
 
@@ -151,6 +156,25 @@ class RunCaptureDeadCaptureTest(unittest.TestCase):
         self.assertEqual(hits, {"1.1.1.1": 3})
 
 
+class RunProbesReturnTest(unittest.TestCase):
+    ## run_probes must ALWAYS return a 3-tuple (tor, craft, detail): main unpacks
+    ## three values, so a 2-tuple on a subprocess failure would crash instead of
+    ## giving the fail-closed ERROR verdict.
+    def setUp(self):
+        self._orig = gw.subprocess.run
+
+    def tearDown(self):
+        gw.subprocess.run = self._orig
+
+    def test_subprocess_failure_returns_triple(self):
+        def boom(*_a, **_k):
+            raise FileNotFoundError("anon-whonix-run not on PATH")
+        gw.subprocess.run = boom
+        out = gw.run_probes("/tmp/repo", 15)
+        self.assertEqual(out, (gw.ERROR, gw.ERROR, {}))
+        liveness, craft, detail = out  # must not raise
+
+
 class ResolveTargetsTest(unittest.TestCase):
     def test_default_includes_craft_src(self):
         targets, bad = gw.resolve_targets(None)
@@ -169,9 +193,21 @@ class ResolveTargetsTest(unittest.TestCase):
         _t, bad = gw.resolve_targets(["1.1.1.1; touch /tmp/pwn"])
         self.assertEqual(bad, "1.1.1.1; touch /tmp/pwn")
 
+    def test_ipv6_zone_id_injection_rejected(self):
+        ## ipaddress ACCEPTS a zone id and keeps its raw text -- must still be rejected.
+        _t, bad = gw.resolve_targets(["fe80::1%$(touch inj)"])
+        self.assertEqual(bad, "fe80::1%$(touch inj)")
+
     def test_non_ip_rejected(self):
         _t, bad = gw.resolve_targets(["not-an-ip"])
         self.assertEqual(bad, "not-an-ip")
+
+    def test_targets_canonicalized(self):
+        ## a valid but non-canonical address is replaced by its canonical form, so only
+        ## [0-9a-f:.] can reach the shell even if ipaddress were lenient about the input.
+        targets, bad = gw.resolve_targets(["2001:0db8:0000:0000:0000:0000:0000:0001"])
+        self.assertIsNone(bad)
+        self.assertIn("2001:db8::1", targets)
 
 
 class CraftControlTest(unittest.TestCase):
