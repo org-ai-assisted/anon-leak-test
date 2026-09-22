@@ -113,10 +113,14 @@ def run_capture(duration, targets, capture_seconds_slack=3):
         return {}, "no targets"
     targets_sh = " ".join(targets)
     ## timeout bounds tcpdump; '|| true' so its SIGTERM exit does not abort the snippet.
+    ## Then FAIL CLOSED on a dead capture: if tcpdump never ran (e.g. a bad timeout
+    ## interval), the temp file is not a readable pcap, so emit 'CAP DEAD' and the
+    ## caller treats the zero counts as inconclusive, not a false "no leak".
     remote = (
         'set -e; tmp="$(mktemp)"; '
         f'sudo -n timeout {duration + capture_seconds_slack} '
         f'tcpdump --interface any --no-promiscuous-mode -n -w "$tmp" -- {bpf} >/dev/null 2>&1 || true; '
+        'if sudo -n tcpdump -r "$tmp" >/dev/null 2>&1; then printf "CAP OK\\n"; else printf "CAP DEAD\\n"; fi; '
         f'for t in {targets_sh}; do '
         r'printf "HIT %s %s\n" "$t" "$(sudo -n tcpdump -r "$tmp" -n dst host "$t" 2>/dev/null | wc -l)"; '
         'done; '
@@ -132,6 +136,8 @@ def run_capture(duration, targets, capture_seconds_slack=3):
         return None, str(exc)
     if completed.returncode != 0:
         return None, (completed.stderr.strip() or f"capture exit {completed.returncode}")
+    if "CAP OK" not in completed.stdout.splitlines():
+        return None, "capture did not run (pcap unreadable -- dead capture, e.g. tcpdump failed to start)"
     return parse_hit_lines(completed.stdout, targets), None
 
 
@@ -194,6 +200,17 @@ def gateway_result(hits, liveness, craft):
     return verdict
 
 
+def _min_int(low):
+    """argparse type: an int >= low (a negative capture window would make the remote
+    'timeout' interval negative -> tcpdump never runs -> a dead-capture false pass)."""
+    def parse(text):
+        value = int(text)
+        if value < low:
+            raise argparse.ArgumentTypeError(f"must be >= {low}, got {value}")
+        return value
+    return parse
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         prog="anon-leak-gateway-test",
@@ -204,7 +221,7 @@ def parse_args(argv):
         help="clearnet target IP to watch/probe (repeatable); default: the ICMP+NTP defaults",
     )
     parser.add_argument(
-        "--duration", type=int, default=15,
+        "--duration", type=_min_int(1), default=15,
         help="capture window in seconds (default: 15)",
     )
     parser.add_argument(
@@ -212,7 +229,7 @@ def parse_args(argv):
         help="anon-leak-test checkout path inside anon-whonix",
     )
     parser.add_argument(
-        "--settle", type=int, default=5,
+        "--settle", type=_min_int(0), default=5,
         help="seconds to let tcpdump start listening before probing (default: 5)",
     )
     parser.add_argument("--json", action="store_true", help="emit only JSON")

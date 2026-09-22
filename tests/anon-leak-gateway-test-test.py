@@ -99,5 +99,57 @@ class VerdictTest(unittest.TestCase):
         self.assertNotIn("1.1.1.1 ", v["message"] + " ")
 
 
+class DurationValidationTest(unittest.TestCase):
+    ## A negative/zero capture window would make the remote 'timeout' interval invalid,
+    ## so tcpdump never runs -- reject it at the CLI, do not reach that dead-capture path.
+    def test_negative_duration_rejected(self):
+        with self.assertRaises(SystemExit):
+            gw.parse_args(["--duration", "-5"])
+
+    def test_zero_duration_rejected(self):
+        with self.assertRaises(SystemExit):
+            gw.parse_args(["--duration", "0"])
+
+    def test_valid_duration_ok(self):
+        self.assertEqual(gw.parse_args(["--duration", "20"]).duration, 20)
+
+
+class _FakeCompleted:
+    def __init__(self, stdout, returncode=0, stderr=""):
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+class RunCaptureDeadCaptureTest(unittest.TestCase):
+    ## Fail closed on a dead capture: a run where tcpdump never wrote a readable pcap
+    ## must be ERROR (None), never zero hits read as "no leak". subprocess is stubbed.
+    def setUp(self):
+        self._orig = gw.subprocess.run
+
+    def tearDown(self):
+        gw.subprocess.run = self._orig
+
+    def _stub(self, stdout, returncode=0):
+        gw.subprocess.run = lambda *a, **k: _FakeCompleted(stdout, returncode)
+
+    def test_dead_capture_marker_is_error(self):
+        self._stub("CAP DEAD\nHIT 1.1.1.1 0\n")
+        hits, err = gw.run_capture(15, ("1.1.1.1",))
+        self.assertIsNone(hits)
+        self.assertIn("dead capture", err)
+
+    def test_missing_marker_is_error(self):
+        self._stub("HIT 1.1.1.1 0\n")
+        hits, err = gw.run_capture(15, ("1.1.1.1",))
+        self.assertIsNone(hits)
+
+    def test_live_capture_parses_hits(self):
+        self._stub("CAP OK\nHIT 1.1.1.1 3\n")
+        hits, err = gw.run_capture(15, ("1.1.1.1",))
+        self.assertIsNone(err)
+        self.assertEqual(hits, {"1.1.1.1": 3})
+
+
 if __name__ == "__main__":
     unittest.main()
