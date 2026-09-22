@@ -60,6 +60,24 @@ class ParseHitLinesTest(unittest.TestCase):
         self.assertEqual(gw.parse_hit_lines("", ["1.1.1.1"]), {"1.1.1.1": 0})
 
 
+class GatewayResultTest(unittest.TestCase):
+    ## Positive control: a zero-hit capture is only "no leak" if Tor egress was confirmed
+    ## working (tor-confirm PASS). A dead link yields zero hits too, so it must be ERROR.
+    def test_live_and_no_hits_passes(self):
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS)["status"], gw.PASS)
+
+    def test_live_with_hits_fails(self):
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 3}, gw.PASS)["status"], gw.FAIL)
+
+    def test_dead_link_is_inconclusive_not_pass(self):
+        ## No confirmed connectivity + zero hits must NOT read as PASS.
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.ERROR)["status"], gw.ERROR)
+
+    def test_workstation_tor_confirm_fail_is_leak(self):
+        ## tor-confirm FAIL means the workstation itself saw non-Tor egress = a leak.
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.FAIL)["status"], gw.FAIL)
+
+
 class VerdictTest(unittest.TestCase):
     def test_no_hits_pass(self):
         v = gw.gateway_verdict({"1.1.1.1": 0, "162.159.200.123": 0})

@@ -93,6 +93,15 @@ from a missing reply. Needs a capture path on sys-leaktest (passwordless sudo, o
 `tcpdump` with `cap_net_raw`). Emits verdicts + destinations only, never the machine's
 own clearnet IP.
 
+It carries a **positive control**: during the capture it also runs the workstation
+`tor-confirm` probe. A zero-hit capture is reported `PASS` only if Tor egress was
+confirmed working at the time; if connectivity could not be confirmed (e.g. the gateway
+was not routing) the result is `ERROR` (inconclusive), never a dead-link false pass.
+
+sys-leaktest must be a functioning NetVM when tested -- boot it in **unrestricted admin
+mode** (a normal boot that keeps `ip_forward=1` and NetVM routing up), NOT sysmaint mode
+(a maintenance boot that disables forwarding and severs Tor for everything behind it).
+
 ## Limitations
 
 - From inside the workstation a probe observes **replies**: a `FAIL` on a reply is

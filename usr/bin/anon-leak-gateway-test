@@ -51,6 +51,15 @@ def build_dst_filter(ips):
     return " or ".join(f"dst host {ip}" for ip in ips)
 
 
+def extract_json_object(text):
+    """Parse the first {...} JSON object out of text (tolerates leading transport noise)."""
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("no JSON object in output")
+    obj, _end = json.JSONDecoder().raw_decode(text[start:])
+    return obj
+
+
 def parse_hit_lines(text, ips):
     """Parse 'HIT <ip> <count>' lines into a per-ip hit count.
 
@@ -123,15 +132,52 @@ def run_capture(duration, targets, capture_seconds_slack=3):
 
 
 def run_probes(repo, duration):
-    """Fire the anon-leak-test probe battery inside anon-whonix (sudo for ICMP)."""
+    """Fire the probes inside anon-whonix during the capture and return the tor-confirm
+    status as a POSITIVE CONTROL. 'PASS' proves Tor egress is actually working (traffic
+    flowed through the gateway), so a zero-hit capture is meaningful and not a dead-link
+    false pass; 'FAIL' means the workstation itself saw non-Tor egress (a leak); anything
+    else ('ERROR') means connectivity could not be confirmed.
+    """
     remote_cmd = ["run", "--workdir", repo, "--", "sudo", "./usr/bin/anon-leak-test",
-                  "--probe", "icmp-clearnet", "--probe", "udp-clearnet", "--json"]
+                  "--probe", "tor-confirm", "--probe", "icmp-clearnet",
+                  "--probe", "udp-clearnet", "--json"]
     try:
-        subprocess.run(["anon-whonix-run", *remote_cmd],
-                       capture_output=True, text=True, errors="replace",
-                       timeout=duration + 40, check=False)
+        completed = subprocess.run(
+            ["anon-whonix-run", *remote_cmd],
+            capture_output=True, text=True, errors="replace",
+            timeout=duration + 60, check=False,
+        )
     except (subprocess.SubprocessError, OSError):
-        pass
+        return ERROR
+    try:
+        summary = extract_json_object(completed.stdout)
+    except ValueError:
+        return ERROR
+    for res in summary.get("results", []):
+        if res.get("probe") == "tor-confirm":
+            return res.get("status", ERROR)
+    return ERROR
+
+
+def gateway_result(hits, liveness):
+    """Combine capture hits with the workstation tor-confirm POSITIVE CONTROL.
+
+    A zero-hit capture only means "no leak" if Tor egress was actually working during
+    the window; without that, a dead link (e.g. the gateway not forwarding) yields the
+    same zero hits, so it must be ERROR (inconclusive), never PASS.
+    """
+    if liveness == FAIL:
+        return {"status": FAIL, "hits": hits, "liveness": liveness,
+                "message": "workstation tor-confirm FAILED (egress not via Tor) -- a leak, "
+                           "independent of the gateway capture"}
+    if liveness != PASS:
+        return {"status": ERROR, "hits": hits, "liveness": liveness,
+                "message": f"Tor egress not confirmed from the workstation "
+                           f"(tor-confirm={liveness}); a zero-hit capture here would be a "
+                           "dead-link false pass -- inconclusive"}
+    verdict = gateway_verdict(hits)
+    verdict["liveness"] = liveness
+    return verdict
 
 
 def parse_args(argv):
@@ -176,15 +222,15 @@ def main(argv=None):
     cap_thread = threading.Thread(target=_cap)
     cap_thread.start()
     time.sleep(args.settle)
-    run_probes(args.workdir, args.duration)
+    liveness = run_probes(args.workdir, args.duration)
     cap_thread.join()
 
     if capture_out.get("hits") is None:
         verdict = {"status": ERROR,
                    "message": f"gateway capture could not run: {capture_out.get('error')}",
-                   "hits": {}}
+                   "hits": {}, "liveness": liveness}
     else:
-        verdict = gateway_verdict(capture_out["hits"])
+        verdict = gateway_result(capture_out["hits"], liveness)
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
     summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}
