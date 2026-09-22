@@ -150,7 +150,8 @@ class RunProbesSelectionTest(unittest.TestCase):
         ## Replace every network-touching probe with a marker; keep it offline.
         self._saved = {}
         names = ("gather_local_ips", "probe_enumerate", "probe_tor_confirm",
-                 "probe_icmp_clearnet", "probe_udp_clearnet", "probe_ipv6_clearnet")
+                 "probe_icmp_clearnet", "probe_udp_clearnet", "probe_ipv6_clearnet",
+                 "probe_gateway_craft")
         for name in names:
             self._saved[name] = getattr(alt, name)
         self.addCleanup(self._restore)
@@ -161,14 +162,19 @@ class RunProbesSelectionTest(unittest.TestCase):
         alt.probe_icmp_clearnet = lambda target: alt.result("icmp-clearnet", alt.PASS, "stub")
         alt.probe_udp_clearnet = lambda target: alt.result("udp-clearnet", alt.PASS, "stub")
         alt.probe_ipv6_clearnet = lambda local_ips=None: alt.result("ipv6-clearnet", alt.PASS, "stub")
+        ## gateway-craft crafts + sends raw packets (as root it would actually inject),
+        ## so it MUST be stubbed here to keep the unit test offline and side-effect free.
+        alt.probe_gateway_craft = lambda target, craft_src: alt.result("gateway-craft", alt.WARN, "stub")
 
     def _restore(self):
         for name, value in self._saved.items():
             setattr(alt, name, value)
 
     def test_runs_only_selected(self):
-        results = alt.run_probes({"tor-confirm", "icmp-clearnet"}, "1.1.1.1", "162.159.200.123")
-        self.assertEqual([r["probe"] for r in results], ["tor-confirm", "icmp-clearnet"])
+        selected = {"tor-confirm", "icmp-clearnet"}
+        results = alt.run_probes(selected, "1.1.1.1", "162.159.200.123")
+        expected = [p for p in alt.PROBE_ORDER if p in selected]
+        self.assertEqual([r["probe"] for r in results], expected)
 
     def test_preserves_probe_order(self):
         results = alt.run_probes(set(alt.PROBE_ORDER), "1.1.1.1", "162.159.200.123")
@@ -289,10 +295,28 @@ class CraftPacketTest(unittest.TestCase):
         res = alt.probe_gateway_craft("10.0.0.1", "198.51.100.99")
         self.assertEqual(res["status"], alt.ERROR)
 
+    def test_craft_src_unspecified_rejected(self):
+        ## 0.0.0.0 is not forged -- the kernel inserts the host's real address.
+        res = alt.probe_gateway_craft("1.1.1.1", "0.0.0.0")
+        self.assertEqual(res["status"], alt.ERROR)
+
+    def test_craft_src_shorthand_rejected(self):
+        ## inet_aton shorthand ("198.51.100" == 198.51.0.100) must not slip through.
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100")
+        self.assertEqual(res["status"], alt.ERROR)
+
     def test_gateway_craft_not_in_default_probes(self):
         ## correlated-only: a standalone run must not fire it (no self-verifiable reply)
         self.assertNotIn("gateway-craft", alt.DEFAULT_PROBES)
         self.assertIn("gateway-craft", alt.PROBE_ORDER)
+
+    def test_watched_emitters_run_before_tor_confirm(self):
+        ## the crafted/watched-target packets must fire before the slow tor-confirm so
+        ## they land inside the gateway capture window (not after it closes).
+        order = list(alt.PROBE_ORDER)
+        self.assertLess(order.index("gateway-craft"), order.index("tor-confirm"))
+        self.assertLess(order.index("icmp-clearnet"), order.index("tor-confirm"))
+        self.assertLess(order.index("udp-clearnet"), order.index("tor-confirm"))
 
 
 if __name__ == "__main__":

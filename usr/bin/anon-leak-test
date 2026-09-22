@@ -64,12 +64,15 @@ FAIL = "FAIL"
 WARN = "WARN"
 ERROR = "ERROR"
 
-## Probe names in run order. gateway-craft is CORRELATED-ONLY (no self-observable
-## reply), so it is NOT in the default set -- it is opt-in (--probe gateway-craft),
-## driven by anon-leak-gateway-test whose sys-leaktest capture is its verdict.
-PROBE_ORDER = ("enumerate", "tor-confirm", "icmp-clearnet", "udp-clearnet",
-               "ipv6-clearnet", "gateway-craft")
-DEFAULT_PROBES = ("enumerate", "tor-confirm", "icmp-clearnet", "udp-clearnet", "ipv6-clearnet")
+## Probe names in run order. The WATCHED-target emitters (gateway-craft, icmp, udp)
+## run BEFORE the slow tor-confirm (its curl can take tens of seconds) so their
+## packets fall inside the gateway capture window rather than after it closes.
+## gateway-craft is CORRELATED-ONLY (no self-observable reply), so it is NOT in the
+## default set -- it is opt-in (--probe gateway-craft), driven by
+## anon-leak-gateway-test whose sys-leaktest capture is its verdict.
+PROBE_ORDER = ("enumerate", "gateway-craft", "icmp-clearnet", "udp-clearnet",
+               "ipv6-clearnet", "tor-confirm")
+DEFAULT_PROBES = ("enumerate", "icmp-clearnet", "udp-clearnet", "ipv6-clearnet", "tor-confirm")
 
 
 def result(name, status, message, detail=None):
@@ -466,11 +469,23 @@ def _craft_packets(craft_src, own_ip, target):
 
 
 def probe_gateway_craft(clearnet_ipv4, craft_src):
-    """Emit crafted evasion packets toward the clearnet target (verdict is the gateway
-    capture, not a reply here). PASS = emitted; ERROR = could not (fail closed)."""
+    """Emit crafted evasion packets toward the clearnet target. It has no reply to
+    observe here, so its verdict is the gateway-side capture, not this probe: it
+    returns WARN (emitted; verify at the gateway) on success -- never PASS, which
+    the exit contract reads as a proven no-leak -- and ERROR if it could not emit."""
     if not ipv4_is_public(clearnet_ipv4):
         return result("gateway-craft", ERROR,
                       f"craft target must be a public IPv4: {clearnet_ipv4}")
+    ## craft_src must be a well-formed, specific IPv4 (a forged source): reject
+    ## inet_aton shorthand like "198.51.100" and the unspecified 0.0.0.0, which the
+    ## kernel would replace with the host's REAL address (leaking it, not a forgery).
+    try:
+        src_obj = ipaddress.ip_address(craft_src)
+    except ValueError:
+        return result("gateway-craft", ERROR, f"invalid craft-src IPv4: {craft_src}")
+    if src_obj.version != 4 or src_obj.is_unspecified:
+        return result("gateway-craft", ERROR,
+                      f"craft-src must be a specific IPv4 (not 0.0.0.0): {craft_src}")
     try:
         own_ip = _own_ipv4(clearnet_ipv4)
     except OSError as exc:
@@ -508,10 +523,10 @@ def probe_gateway_craft(clearnet_ipv4, craft_src):
                       f"(EPERM: {', '.join(ws_blocked)}); none reached the gateway to test",
                       detail)
     ws_note = f"; workstation-firewall-blocked (defense in depth): {', '.join(ws_blocked)}" if ws_blocked else ""
-    return result("gateway-craft", PASS,
+    return result("gateway-craft", WARN,
                   f"emitted {len(sent)} crafted evasion packets ({', '.join(sent)}) toward "
                   f"{clearnet_ipv4} (forged-source reply -> {craft_src}){ws_note}; CORRELATED-ONLY "
-                  "-- the leak verdict is the gateway-side capture, not this workstation",
+                  "-- verify at the gateway-side capture, this is not a no-leak verdict",
                   detail)
 
 

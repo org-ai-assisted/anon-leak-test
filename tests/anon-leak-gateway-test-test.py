@@ -151,5 +151,40 @@ class RunCaptureDeadCaptureTest(unittest.TestCase):
         self.assertEqual(hits, {"1.1.1.1": 3})
 
 
+class ResolveTargetsTest(unittest.TestCase):
+    def test_default_includes_craft_src(self):
+        targets, bad = gw.resolve_targets(None)
+        self.assertIsNone(bad)
+        self.assertIn(gw.CRAFT_SRC, targets)
+
+    def test_custom_targets_still_watch_craft_src(self):
+        ## --target must not drop the forged-source watch address (grok #3).
+        targets, bad = gw.resolve_targets(["1.1.1.1"])
+        self.assertIsNone(bad)
+        self.assertIn(gw.CRAFT_SRC, targets)
+        self.assertIn("1.1.1.1", targets)
+
+    def test_shell_injection_target_rejected(self):
+        ## targets are spliced into a remote 'sh -c' -- a metacharacter payload must fail closed.
+        _t, bad = gw.resolve_targets(["1.1.1.1; touch /tmp/pwn"])
+        self.assertEqual(bad, "1.1.1.1; touch /tmp/pwn")
+
+    def test_non_ip_rejected(self):
+        _t, bad = gw.resolve_targets(["not-an-ip"])
+        self.assertEqual(bad, "not-an-ip")
+
+
+class CraftControlTest(unittest.TestCase):
+    def test_craft_warn_counts_as_emitted(self):
+        ## gateway-craft reports WARN on a successful emit (its verdict is this capture).
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN)["status"], gw.PASS)
+
+    def test_ws_blocked_surfaced_in_pass_message(self):
+        v = gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN, {"ws_blocked": ["sctp", "gre"]})
+        self.assertEqual(v["status"], gw.PASS)
+        self.assertIn("sctp", v["message"])
+        self.assertEqual(v["ws_blocked"], ["sctp", "gre"])
+
+
 if __name__ == "__main__":
     unittest.main()

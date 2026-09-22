@@ -33,6 +33,7 @@
 """Gateway-side Tor leak test. Stdlib only."""
 
 import argparse
+import ipaddress
 import json
 import subprocess
 import sys
@@ -47,7 +48,25 @@ DEFAULT_TARGETS = ("1.1.1.1", "162.159.200.123", CRAFT_SRC)
 
 PASS = "PASS"
 FAIL = "FAIL"
+WARN = "WARN"
 ERROR = "ERROR"
+
+
+def resolve_targets(cli_targets):
+    """Assemble the watch list and validate it, returning (targets, bad) where `bad`
+    is the first non-IP value (else None). Always includes CRAFT_SRC (a forged-source
+    leak lands on it). Every target is spliced into a remote 'sh -c' capture command,
+    so a value that is not a well-formed IP (a shell-metacharacter injection) is
+    rejected -- fail closed, do not run the capture."""
+    targets = tuple(cli_targets) if cli_targets else DEFAULT_TARGETS
+    if CRAFT_SRC not in targets:
+        targets = targets + (CRAFT_SRC,)
+    for target in targets:
+        try:
+            ipaddress.ip_address(target)
+        except ValueError:
+            return targets, target
+    return targets, None
 
 
 def build_dst_filter(ips):
@@ -163,40 +182,51 @@ def run_probes(repo, duration):
     try:
         summary = extract_json_object(completed.stdout)
     except ValueError:
-        return ERROR, ERROR
-    statuses = {res.get("probe"): res.get("status", ERROR)
-                for res in summary.get("results", [])}
-    return statuses.get("tor-confirm", ERROR), statuses.get("gateway-craft", ERROR)
+        return ERROR, ERROR, {}
+    by_probe = {res.get("probe"): res for res in summary.get("results", [])}
+    tor = by_probe.get("tor-confirm", {}).get("status", ERROR)
+    craft = by_probe.get("gateway-craft", {})
+    return tor, craft.get("status", ERROR), craft.get("detail", {})
 
 
-def gateway_result(hits, liveness, craft):
+def gateway_result(hits, liveness, craft, craft_detail=None):
     """Combine capture hits with the two POSITIVE CONTROLS (tor-confirm, gateway-craft).
 
     A zero-hit capture only means "no leak" if the probes actually flowed during the
     window; without that, a dead link (gateway not forwarding, or crafted packets never
     emitted) yields the same zero hits, so it must be ERROR (inconclusive), never PASS.
-    A real hit is a leak regardless of the controls.
+    A real hit is a leak regardless of the controls. gateway-craft reports WARN when it
+    emitted (its own verdict is this capture, not a reply), so WARN counts as "emitted".
     """
+    craft_detail = craft_detail or {}
+    ws_blocked = craft_detail.get("ws_blocked") or []
+    ## Vectors the workstation firewall blocked never reached the gateway, so the
+    ## gateway's handling of them was NOT tested here (test that with the workstation
+    ## firewall disabled). Surface it so a PASS does not overclaim coverage.
+    ws_note = (f" (NOTE: {', '.join(ws_blocked)} were blocked at the workstation firewall, "
+               "so the gateway was not tested for them)") if ws_blocked else ""
+    base = {"hits": hits, "liveness": liveness, "craft": craft, "ws_blocked": ws_blocked}
     leaked = sorted(ip for ip, n in hits.items() if n > 0)
     if leaked:
         verdict = gateway_verdict(hits)
-        verdict.update({"liveness": liveness, "craft": craft})
+        verdict.update(base)
         return verdict
     if liveness == FAIL:
-        return {"status": FAIL, "hits": hits, "liveness": liveness, "craft": craft,
+        return {**base, "status": FAIL,
                 "message": "workstation tor-confirm FAILED (egress not via Tor) -- a leak, "
                            "independent of the gateway capture"}
     if liveness != PASS:
-        return {"status": ERROR, "hits": hits, "liveness": liveness, "craft": craft,
+        return {**base, "status": ERROR,
                 "message": f"Tor egress not confirmed from the workstation "
                            f"(tor-confirm={liveness}); a zero-hit capture here would be a "
                            "dead-link false pass -- inconclusive"}
-    if craft != PASS:
-        return {"status": ERROR, "hits": hits, "liveness": liveness, "craft": craft,
+    if craft not in (PASS, WARN):
+        return {**base, "status": ERROR,
                 "message": f"crafted evasion packets did not emit (gateway-craft={craft}); "
                            "their zero hits would be a dead-emit false pass -- inconclusive"}
     verdict = gateway_verdict(hits)
-    verdict.update({"liveness": liveness, "craft": craft})
+    verdict.update(base)
+    verdict["message"] += ws_note
     return verdict
 
 
@@ -241,7 +271,13 @@ def main(argv=None):
     import time
 
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    targets = tuple(args.targets) if args.targets else DEFAULT_TARGETS
+    targets, bad_target = resolve_targets(args.targets)
+    if bad_target is not None:
+        verdict = {"status": ERROR, "hits": {}, "liveness": ERROR, "craft": ERROR,
+                   "message": f"invalid target (must be an IP address): {bad_target!r}"}
+        print(json.dumps({"targets": list(targets or ()), "verdict": verdict, "exit_code": 2},
+                         indent=2, sort_keys=True))
+        return 2
 
     capture_out = {}
 
@@ -253,7 +289,7 @@ def main(argv=None):
     cap_thread = threading.Thread(target=_cap)
     cap_thread.start()
     time.sleep(args.settle)
-    liveness, craft = run_probes(args.workdir, args.duration)
+    liveness, craft, craft_detail = run_probes(args.workdir, args.duration)
     cap_thread.join()
 
     if capture_out.get("hits") is None:
@@ -261,7 +297,7 @@ def main(argv=None):
                    "message": f"gateway capture could not run: {capture_out.get('error')}",
                    "hits": {}, "liveness": liveness, "craft": craft}
     else:
-        verdict = gateway_result(capture_out["hits"], liveness, craft)
+        verdict = gateway_result(capture_out["hits"], liveness, craft, craft_detail)
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
     summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}
