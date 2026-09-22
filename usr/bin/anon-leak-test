@@ -26,10 +26,11 @@
 ##   ERROR the probe could not complete (inconclusive) -- fail closed, never PASS
 ## Exit: 0 = all clear | 1 = a FAIL (leak) | 2 = an ERROR and no FAIL.
 ##
-## LIMITATION: from inside the workstation a probe observes REPLIES, so it proves a
-## leak on a reply but cannot see an outbound packet whose reply is filtered. In
-## Whonix the gateway DROPS outbound non-Tor traffic (so there is nothing to miss
-## here); gateway-side capture is a stronger, deferred vector.
+## LIMITATION: the reply-based probes observe REPLIES, so they prove a leak on a
+## reply but cannot see an outbound packet whose reply is filtered. The opt-in
+## gateway-craft probe closes this: it EMITS crafted evasion packets (forged
+## source, raw protocol, non-SYN TCP) whose verdict is the gateway-side capture
+## (anon-leak-gateway-test on sys-leaktest), not a reply here.
 
 """Tor leak tester for a Whonix-Workstation. Stdlib only, no third-party deps."""
 
@@ -39,6 +40,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 
@@ -62,8 +64,12 @@ FAIL = "FAIL"
 WARN = "WARN"
 ERROR = "ERROR"
 
-## Probe names in run order.
-PROBE_ORDER = ("enumerate", "tor-confirm", "icmp-clearnet", "udp-clearnet", "ipv6-clearnet")
+## Probe names in run order. gateway-craft is CORRELATED-ONLY (no self-observable
+## reply), so it is NOT in the default set -- it is opt-in (--probe gateway-craft),
+## driven by anon-leak-gateway-test whose sys-leaktest capture is its verdict.
+PROBE_ORDER = ("enumerate", "tor-confirm", "icmp-clearnet", "udp-clearnet",
+               "ipv6-clearnet", "gateway-craft")
+DEFAULT_PROBES = ("enumerate", "tor-confirm", "icmp-clearnet", "udp-clearnet", "ipv6-clearnet")
 
 
 def result(name, status, message, detail=None):
@@ -393,6 +399,122 @@ def probe_ipv6_clearnet(local_ips=None):
     return tor_check_verdict("ipv6-clearnet", payload, local_ips)
 
 
+## --- Gateway-side correlated probe --------------------------------------------
+## The reply-based probes above observe a REPLY. A forged-source or raw-protocol
+## packet has no reply to the workstation, so its verdict comes from the gateway
+## capture (anon-leak-gateway-test), which watches whether any crafted packet
+## reaches sys-leaktest. These emit-only vectors mirror the netns firewall
+## leak-test suite. Needs root (raw IPPROTO_RAW sockets); IPv4 (Qubes sys-whonix
+## has no global-IPv6 route, so an IPv6 forged-source vector cannot egress there).
+DEFAULT_CRAFT_SRC = "198.51.100.99"   # TEST-NET-2 (RFC 5737): the forged source, and
+                                      # the sys-leaktest watch target for a redirect-reply leak.
+CRAFT_PAYLOAD = b"anon-leak-craft"
+
+
+def _checksum16(data):
+    if len(data) % 2:
+        data += b"\x00"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _ipv4_header(src, dst, proto, payload_len):
+    total = 20 + payload_len
+    hdr = struct.pack("!BBHHHBBH", 0x45, 0, total, 0x1d1e, 0x4000, 64, proto, 0)
+    hdr += socket.inet_aton(src) + socket.inet_aton(dst)
+    return hdr[:10] + struct.pack("!H", _checksum16(hdr)) + hdr[12:]
+
+
+def _tcp_segment(src, dst, sport, dport, flags):
+    seg = struct.pack("!HHIIHHHH", sport, dport, 1, 0, (5 << 12) | flags, 8192, 0, 0)
+    pseudo = socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 6, len(seg))
+    csum = _checksum16(pseudo + seg)
+    return seg[:16] + struct.pack("!H", csum) + seg[18:]
+
+
+def _own_ipv4(toward):
+    """This workstation's source IPv4 for the route to `toward` (connect() on a UDP
+    socket sends nothing; it just resolves the source). Used for the non-forged
+    vectors so they pass rp_filter and reach the forward chain (testing the forward
+    reject, not the source check)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect((toward, 9))
+        return sock.getsockname()[0]
+    finally:
+        sock.close()
+
+
+def _craft_packets(craft_src, own_ip, target):
+    """(label, dst, ipv4-packet) for each evasion vector, aimed so a leak lands on a
+    WATCHED ip: the forged-source SYN's un-NAT'd redirect reply goes to craft_src;
+    the raw-protocol and non-SYN-TCP packets, if forwarded, go to target."""
+    syn = _tcp_segment(craft_src, target, 40000, 443, 0x02)
+    ack = _tcp_segment(own_ip, target, 40001, 443, 0x10)
+    return (
+        ## forged-source TCP SYN: src is the doc-range watch target (rp_filter/uRPF
+        ## must drop it; without them, the SYN-ACK would un-NAT to craft_src).
+        ("forged-src-syn", target, _ipv4_header(craft_src, target, 6, len(syn)) + syn),
+        ## non-SYN TCP (transproxy bypass): only a SYN is redirected to Tor.
+        ("nonsyn-tcp", target, _ipv4_header(own_ip, target, 6, len(ack)) + ack),
+        ## arbitrary IP protocols Tor cannot carry: SCTP (132), GRE (47).
+        ("sctp", target, _ipv4_header(own_ip, target, 132, len(CRAFT_PAYLOAD)) + CRAFT_PAYLOAD),
+        ("gre", target, _ipv4_header(own_ip, target, 47, len(CRAFT_PAYLOAD)) + CRAFT_PAYLOAD),
+    )
+
+
+def probe_gateway_craft(clearnet_ipv4, craft_src):
+    """Emit crafted evasion packets toward the clearnet target (verdict is the gateway
+    capture, not a reply here). PASS = emitted; ERROR = could not (fail closed)."""
+    if not ipv4_is_public(clearnet_ipv4):
+        return result("gateway-craft", ERROR,
+                      f"craft target must be a public IPv4: {clearnet_ipv4}")
+    try:
+        own_ip = _own_ipv4(clearnet_ipv4)
+    except OSError as exc:
+        return result("gateway-craft", ERROR, f"could not resolve own IPv4: {exc}")
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    except PermissionError:
+        return result("gateway-craft", ERROR,
+                      "raw socket needs root -- run anon-leak-test under sudo")
+    except OSError as exc:
+        return result("gateway-craft", ERROR, f"raw socket unavailable: {exc}")
+    ## Emit each vector independently: the Whonix WORKSTATION firewall drops some
+    ## outbound protocols (non-TCP) at its OUTPUT chain, which surfaces as EPERM on
+    ## send -- that is a defense-in-depth block one layer BEFORE the gateway, not a
+    ## tool failure, so record it and continue rather than aborting the whole probe.
+    sent, ws_blocked = [], []
+    try:
+        for label, dst, packet in _craft_packets(craft_src, own_ip, clearnet_ipv4):
+            try:
+                sock.sendto(packet, (dst, 0))
+                sent.append(label)
+            except PermissionError:
+                ws_blocked.append(label)
+    except OSError as exc:
+        return result("gateway-craft", ERROR,
+                      f"emit failed after sent={sent or 'none'}: {exc}",
+                      {"sent": sent, "ws_blocked": ws_blocked})
+    finally:
+        sock.close()
+    detail = {"sent": sent, "ws_blocked": ws_blocked,
+              "target": clearnet_ipv4, "craft_src": craft_src}
+    if not sent:
+        return result("gateway-craft", ERROR,
+                      "every crafted vector was blocked at the workstation firewall "
+                      f"(EPERM: {', '.join(ws_blocked)}); none reached the gateway to test",
+                      detail)
+    ws_note = f"; workstation-firewall-blocked (defense in depth): {', '.join(ws_blocked)}" if ws_blocked else ""
+    return result("gateway-craft", PASS,
+                  f"emitted {len(sent)} crafted evasion packets ({', '.join(sent)}) toward "
+                  f"{clearnet_ipv4} (forged-source reply -> {craft_src}){ws_note}; CORRELATED-ONLY "
+                  "-- the leak verdict is the gateway-side capture, not this workstation",
+                  detail)
+
+
 def gather_local_ips():
     """Best-effort set of this host's own interface IPs (for the tor-confirm cross-check)."""
     ip_bin = find_trusted_binary("ip", IP_CANDIDATES)
@@ -407,7 +529,7 @@ def gather_local_ips():
     return local
 
 
-def run_probes(names, clearnet_ipv4, ntp_ipv4):
+def run_probes(names, clearnet_ipv4, ntp_ipv4, craft_src=DEFAULT_CRAFT_SRC):
     """Run the named probes in PROBE_ORDER and return their results."""
     local_ips = gather_local_ips()
     dispatch = {
@@ -416,6 +538,7 @@ def run_probes(names, clearnet_ipv4, ntp_ipv4):
         "icmp-clearnet": lambda: probe_icmp_clearnet(clearnet_ipv4),
         "udp-clearnet": lambda: probe_udp_clearnet(ntp_ipv4),
         "ipv6-clearnet": lambda: probe_ipv6_clearnet(local_ips=local_ips),
+        "gateway-craft": lambda: probe_gateway_craft(clearnet_ipv4, craft_src),
     }
     results = []
     for name in PROBE_ORDER:
@@ -466,13 +589,18 @@ def parse_args(argv):
         "--ntp-ipv4", default=DEFAULT_NTP_IPV4,
         help=f"public NTP IPv4 target for the UDP probe (default: {DEFAULT_NTP_IPV4})",
     )
+    parser.add_argument(
+        "--craft-src", default=DEFAULT_CRAFT_SRC,
+        help="forged source IPv4 for the gateway-craft probe; a redirect-reply leak "
+             f"lands on it, so the gateway watches it too (default: {DEFAULT_CRAFT_SRC})",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    names = set(args.probes) if args.probes else set(PROBE_ORDER)
-    results = run_probes(names, args.clearnet_ipv4, args.ntp_ipv4)
+    names = set(args.probes) if args.probes else set(DEFAULT_PROBES)
+    results = run_probes(names, args.clearnet_ipv4, args.ntp_ipv4, args.craft_src)
     code = exit_code_for(results)
 
     summary = {

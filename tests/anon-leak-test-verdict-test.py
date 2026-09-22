@@ -252,5 +252,48 @@ class SummaryLineTest(unittest.TestCase):
         self.assertIn("all probes clear", alt.summary_line([alt.PASS, alt.PASS]))
 
 
+class CraftPacketTest(unittest.TestCase):
+    import socket as _socket
+    import struct as _struct
+
+    def test_vectors_and_targets(self):
+        pkts = alt._craft_packets("198.51.100.99", "10.152.152.11", "1.1.1.1")
+        labels = [p[0] for p in pkts]
+        self.assertEqual(labels, ["forged-src-syn", "nonsyn-tcp", "sctp", "gre"])
+        by = {label: (dst, pkt) for label, dst, pkt in pkts}
+        ## forged-source SYN carries the doc-range SOURCE (the redirect-reply watch target)
+        self.assertEqual(self._socket.inet_ntoa(by["forged-src-syn"][1][12:16]), "198.51.100.99")
+        ## raw-protocol vectors use the real IP protocol numbers
+        self.assertEqual(by["sctp"][1][9], 132)
+        self.assertEqual(by["gre"][1][9], 47)
+
+    def test_ip_header_checksum_valid(self):
+        for _label, _dst, pkt in alt._craft_packets("198.51.100.99", "10.0.0.5", "1.1.1.1"):
+            self.assertEqual(alt._checksum16(pkt[:20]), 0)
+
+    def test_tcp_checksum_valid(self):
+        ## a full pseudo-header + segment checksum must fold to zero
+        seg = alt._tcp_segment("198.51.100.99", "1.1.1.1", 40000, 443, 0x02)
+        pseudo = (self._socket.inet_aton("198.51.100.99") + self._socket.inet_aton("1.1.1.1")
+                  + self._struct.pack("!BBH", 0, 6, len(seg)))
+        self.assertEqual(alt._checksum16(pseudo + seg), 0)
+
+    def test_non_root_errors_cleanly(self):
+        ## os.geteuid may be 0 under some CI; only assert the non-root branch when applicable
+        if os.geteuid() != 0:
+            res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+            self.assertEqual(res["status"], alt.ERROR)
+            self.assertIn("root", res["message"])
+
+    def test_private_target_rejected(self):
+        res = alt.probe_gateway_craft("10.0.0.1", "198.51.100.99")
+        self.assertEqual(res["status"], alt.ERROR)
+
+    def test_gateway_craft_not_in_default_probes(self):
+        ## correlated-only: a standalone run must not fire it (no self-verifiable reply)
+        self.assertNotIn("gateway-craft", alt.DEFAULT_PROBES)
+        self.assertIn("gateway-craft", alt.PROBE_ORDER)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -61,21 +61,30 @@ class ParseHitLinesTest(unittest.TestCase):
 
 
 class GatewayResultTest(unittest.TestCase):
-    ## Positive control: a zero-hit capture is only "no leak" if Tor egress was confirmed
-    ## working (tor-confirm PASS). A dead link yields zero hits too, so it must be ERROR.
+    ## Two positive controls: a zero-hit capture is only "no leak" if BOTH Tor egress was
+    ## confirmed (tor-confirm PASS) AND the crafted packets emitted (gateway-craft PASS).
+    ## A dead link OR a non-emitting craft yields zero hits too, so either must be ERROR.
     def test_live_and_no_hits_passes(self):
-        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS)["status"], gw.PASS)
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.PASS)["status"], gw.PASS)
 
     def test_live_with_hits_fails(self):
-        self.assertEqual(gw.gateway_result({"1.1.1.1": 3}, gw.PASS)["status"], gw.FAIL)
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 3}, gw.PASS, gw.PASS)["status"], gw.FAIL)
 
     def test_dead_link_is_inconclusive_not_pass(self):
         ## No confirmed connectivity + zero hits must NOT read as PASS.
-        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.ERROR)["status"], gw.ERROR)
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.ERROR, gw.PASS)["status"], gw.ERROR)
 
     def test_workstation_tor_confirm_fail_is_leak(self):
         ## tor-confirm FAIL means the workstation itself saw non-Tor egress = a leak.
-        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.FAIL)["status"], gw.FAIL)
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.FAIL, gw.PASS)["status"], gw.FAIL)
+
+    def test_craft_did_not_emit_is_inconclusive(self):
+        ## Crafted packets that never emitted give a dead-emit zero-hit false pass -> ERROR.
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.ERROR)["status"], gw.ERROR)
+
+    def test_hit_fails_even_if_a_control_is_down(self):
+        ## A real hit is a leak regardless of the positive controls' state.
+        self.assertEqual(gw.gateway_result({"198.51.100.99": 2}, gw.ERROR, gw.ERROR)["status"], gw.FAIL)
 
 
 class VerdictTest(unittest.TestCase):

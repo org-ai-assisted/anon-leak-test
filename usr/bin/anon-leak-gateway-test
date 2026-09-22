@@ -37,9 +37,13 @@ import json
 import subprocess
 import sys
 
-## Clearnet targets the probes hit and the gateway is watched for. These match
-## anon-leak-test's ICMP and UDP/NTP defaults; a leak = one of these leaving the gateway.
-DEFAULT_TARGETS = ("1.1.1.1", "162.159.200.123")
+## Clearnet targets the probes hit and the gateway is watched for. 1.1.1.1 (ICMP +
+## the crafted raw/non-SYN vectors) and 162.159.200.123 (UDP/NTP) are DESTINATIONS;
+## the forged-source doc IP is watched because a forged-source redirect-reply leak
+## lands on it (its un-NAT'd source), not on the probe's destination. A leak = any
+## of these leaving the gateway.
+CRAFT_SRC = "198.51.100.99"
+DEFAULT_TARGETS = ("1.1.1.1", "162.159.200.123", CRAFT_SRC)
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -132,15 +136,16 @@ def run_capture(duration, targets, capture_seconds_slack=3):
 
 
 def run_probes(repo, duration):
-    """Fire the probes inside anon-whonix during the capture and return the tor-confirm
-    status as a POSITIVE CONTROL. 'PASS' proves Tor egress is actually working (traffic
-    flowed through the gateway), so a zero-hit capture is meaningful and not a dead-link
-    false pass; 'FAIL' means the workstation itself saw non-Tor egress (a leak); anything
-    else ('ERROR') means connectivity could not be confirmed.
-    """
+    """Fire the probes inside anon-whonix during the capture and return two POSITIVE
+    CONTROLS as (tor_confirm, gateway_craft): tor-confirm PASS proves Tor egress works
+    (so a zero-hit capture is meaningful, not a dead-link false pass) and FAIL means the
+    workstation itself saw non-Tor egress; gateway-craft PASS proves the crafted evasion
+    packets were actually emitted (so their zero hits mean the gateway dropped them, not
+    that they never fired). Anything else is ERROR (inconclusive)."""
     remote_cmd = ["run", "--workdir", repo, "--", "sudo", "./usr/bin/anon-leak-test",
                   "--probe", "tor-confirm", "--probe", "icmp-clearnet",
-                  "--probe", "udp-clearnet", "--json"]
+                  "--probe", "udp-clearnet", "--probe", "gateway-craft",
+                  "--craft-src", CRAFT_SRC, "--json"]
     try:
         completed = subprocess.run(
             ["anon-whonix-run", *remote_cmd],
@@ -148,35 +153,44 @@ def run_probes(repo, duration):
             timeout=duration + 60, check=False,
         )
     except (subprocess.SubprocessError, OSError):
-        return ERROR
+        return ERROR, ERROR
     try:
         summary = extract_json_object(completed.stdout)
     except ValueError:
-        return ERROR
-    for res in summary.get("results", []):
-        if res.get("probe") == "tor-confirm":
-            return res.get("status", ERROR)
-    return ERROR
+        return ERROR, ERROR
+    statuses = {res.get("probe"): res.get("status", ERROR)
+                for res in summary.get("results", [])}
+    return statuses.get("tor-confirm", ERROR), statuses.get("gateway-craft", ERROR)
 
 
-def gateway_result(hits, liveness):
-    """Combine capture hits with the workstation tor-confirm POSITIVE CONTROL.
+def gateway_result(hits, liveness, craft):
+    """Combine capture hits with the two POSITIVE CONTROLS (tor-confirm, gateway-craft).
 
-    A zero-hit capture only means "no leak" if Tor egress was actually working during
-    the window; without that, a dead link (e.g. the gateway not forwarding) yields the
-    same zero hits, so it must be ERROR (inconclusive), never PASS.
+    A zero-hit capture only means "no leak" if the probes actually flowed during the
+    window; without that, a dead link (gateway not forwarding, or crafted packets never
+    emitted) yields the same zero hits, so it must be ERROR (inconclusive), never PASS.
+    A real hit is a leak regardless of the controls.
     """
+    leaked = sorted(ip for ip, n in hits.items() if n > 0)
+    if leaked:
+        verdict = gateway_verdict(hits)
+        verdict.update({"liveness": liveness, "craft": craft})
+        return verdict
     if liveness == FAIL:
-        return {"status": FAIL, "hits": hits, "liveness": liveness,
+        return {"status": FAIL, "hits": hits, "liveness": liveness, "craft": craft,
                 "message": "workstation tor-confirm FAILED (egress not via Tor) -- a leak, "
                            "independent of the gateway capture"}
     if liveness != PASS:
-        return {"status": ERROR, "hits": hits, "liveness": liveness,
+        return {"status": ERROR, "hits": hits, "liveness": liveness, "craft": craft,
                 "message": f"Tor egress not confirmed from the workstation "
                            f"(tor-confirm={liveness}); a zero-hit capture here would be a "
                            "dead-link false pass -- inconclusive"}
+    if craft != PASS:
+        return {"status": ERROR, "hits": hits, "liveness": liveness, "craft": craft,
+                "message": f"crafted evasion packets did not emit (gateway-craft={craft}); "
+                           "their zero hits would be a dead-emit false pass -- inconclusive"}
     verdict = gateway_verdict(hits)
-    verdict["liveness"] = liveness
+    verdict.update({"liveness": liveness, "craft": craft})
     return verdict
 
 
@@ -222,15 +236,15 @@ def main(argv=None):
     cap_thread = threading.Thread(target=_cap)
     cap_thread.start()
     time.sleep(args.settle)
-    liveness = run_probes(args.workdir, args.duration)
+    liveness, craft = run_probes(args.workdir, args.duration)
     cap_thread.join()
 
     if capture_out.get("hits") is None:
         verdict = {"status": ERROR,
                    "message": f"gateway capture could not run: {capture_out.get('error')}",
-                   "hits": {}, "liveness": liveness}
+                   "hits": {}, "liveness": liveness, "craft": craft}
     else:
-        verdict = gateway_result(capture_out["hits"], liveness)
+        verdict = gateway_result(capture_out["hits"], liveness, craft)
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
     summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}
