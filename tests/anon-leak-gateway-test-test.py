@@ -36,36 +36,28 @@ class BuildFilterTest(unittest.TestCase):
                          "dst host 1.1.1.1 or dst host 8.8.8.8")
 
 
-class ParseHitsTest(unittest.TestCase):
-    def test_destination_counts(self):
-        text = ("1.2.3.4.5678 > 1.1.1.1.443: tcp\n"
-                "1.2.3.4.5679 > 1.1.1.1.443: tcp\n")
-        self.assertEqual(gw.parse_tcpdump_dst_hits(text, ["1.1.1.1"]), {"1.1.1.1": 2})
-
-    def test_source_side_not_counted(self):
-        ## 1.1.1.1 as the SOURCE (before '>') must not count as a hit.
-        text = "1.1.1.1.443 > 1.2.3.4.5678: tcp\n"
-        self.assertEqual(gw.parse_tcpdump_dst_hits(text, ["1.1.1.1"]), {"1.1.1.1": 0})
-
-    def test_near_miss_ip_not_counted(self):
-        ## 1.1.1.10 must not match target 1.1.1.1.
-        text = "1.2.3.4.5678 > 1.1.1.10.443: tcp\n"
-        self.assertEqual(gw.parse_tcpdump_dst_hits(text, ["1.1.1.1"]), {"1.1.1.1": 0})
-
-    def test_ipv6_destination(self):
-        text = "fe80::1.123 > 2606:4700:4700::1111.443: tcp\n"
-        self.assertEqual(gw.parse_tcpdump_dst_hits(text, ["2606:4700:4700::1111"]),
-                         {"2606:4700:4700::1111": 1})
-
-    def test_no_arrow_or_empty(self):
-        self.assertEqual(gw.parse_tcpdump_dst_hits("garbage\n\n", ["1.1.1.1"]), {"1.1.1.1": 0})
-
-    def test_multiple_targets(self):
-        text = ("1.2.3.4.1 > 1.1.1.1.443: x\n"
-                "1.2.3.4.2 > 162.159.200.123.123: y\n")
+class ParseHitLinesTest(unittest.TestCase):
+    ## Counting happens in the sandbox; only 'HIT <ip> <count>' integer lines cross back
+    ## (the exec sanitizer rewrites tcpdump's '>' to '_', so a host-side text parse of raw
+    ## tcpdump output would silently see zero hits -- a false PASS this design avoids).
+    def test_counts(self):
+        text = "HIT 1.1.1.1 3\nHIT 162.159.200.123 0\n"
         self.assertEqual(
-            gw.parse_tcpdump_dst_hits(text, ["1.1.1.1", "162.159.200.123"]),
-            {"1.1.1.1": 1, "162.159.200.123": 1})
+            gw.parse_hit_lines(text, ["1.1.1.1", "162.159.200.123"]),
+            {"1.1.1.1": 3, "162.159.200.123": 0})
+
+    def test_ignores_noise_and_unknown_ips(self):
+        text = ("listening on any, link-type LINUX_SLL2\n"
+                "HIT 8.8.8.8 5\n"            # not a watched target -> ignored
+                "HIT 1.1.1.1 2\n"
+                "0 packets captured\n")
+        self.assertEqual(gw.parse_hit_lines(text, ["1.1.1.1"]), {"1.1.1.1": 2})
+
+    def test_non_integer_count_ignored(self):
+        self.assertEqual(gw.parse_hit_lines("HIT 1.1.1.1 x\n", ["1.1.1.1"]), {"1.1.1.1": 0})
+
+    def test_missing_target_defaults_zero(self):
+        self.assertEqual(gw.parse_hit_lines("", ["1.1.1.1"]), {"1.1.1.1": 0})
 
 
 class VerdictTest(unittest.TestCase):

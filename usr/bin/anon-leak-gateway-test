@@ -51,25 +51,22 @@ def build_dst_filter(ips):
     return " or ".join(f"dst host {ip}" for ip in ips)
 
 
-def parse_tcpdump_dst_hits(text, ips):
-    """Count, per target IP, tcpdump text lines whose destination is that IP.
+def parse_hit_lines(text, ips):
+    """Parse 'HIT <ip> <count>' lines into a per-ip hit count.
 
-    tcpdump '-n -q' prints '<ts> IP src.p > dst.p: ...' (or 'IP6'), so a target appears
-    as '> <ip>.' or '> <ip>:' on the destination side. Anchoring on the '> ' arrow avoids
-    counting a source-side or payload mention.
+    Counting is done INSIDE sys-leaktest (tcpdump's own BPF, then wc -l) and only integer
+    lines cross back, so the exec output sanitizer -- which rewrites tcpdump's '>' arrow to
+    '_' on the host side -- cannot corrupt the result (a host-side text parse of tcpdump
+    output silently sees zero hits and reports a false PASS).
     """
     hits = {ip: 0 for ip in ips}
     for line in text.splitlines():
-        arrow = line.find("> ")
-        if arrow == -1:
-            continue
-        dst = line[arrow + 2:]
-        for ip in ips:
-            ## dst is '<ip>.<port>:' (v4) or '<ip>.<port>:' with ip containing ':' (v6);
-            ## match the ip followed by the port/end separator so 1.1.1.1 != 1.1.1.10.
-            if dst.startswith(f"{ip}.") or dst.startswith(f"{ip}:") or dst.startswith(f"{ip} "):
-                hits[ip] += 1
-                break
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "HIT" and parts[1] in hits:
+            try:
+                hits[parts[1]] = int(parts[2])
+            except ValueError:
+                pass
     return hits
 
 
@@ -90,29 +87,39 @@ def gateway_verdict(hits_by_dest):
 
 
 def run_capture(duration, targets, capture_seconds_slack=3):
-    """Run a bounded, filtered tcpdump on sys-leaktest; return (text, error).
+    """Capture on sys-leaktest and return (hits_by_target, error).
 
-    Needs a capture path on sys-leaktest (passwordless sudo, or tcpdump with cap_net_raw).
-    Captures on all interfaces so the sys-whonix-facing vif need not be named.
+    tcpdump writes a bounded pcap on all interfaces (so the sys-whonix-facing vif need not
+    be named), then each target is COUNTED in the sandbox via tcpdump's own BPF re-read and
+    wc -l; only 'HIT <ip> <count>' integer lines cross back (sanitizer-immune -- see
+    parse_hit_lines). Needs a capture path on sys-leaktest (passwordless sudo, or tcpdump
+    with cap_net_raw).
     """
     bpf = build_dst_filter(targets)
-    ## timeout wraps tcpdump so a no-leak run (zero matching packets) still returns.
+    if not bpf:
+        return {}, "no targets"
+    targets_sh = " ".join(targets)
+    ## timeout bounds tcpdump; '|| true' so its SIGTERM exit does not abort the snippet.
     remote = (
-        f"sudo -n timeout {duration + capture_seconds_slack} "
-        f"tcpdump --interface any --no-promiscuous-mode -n -q -t -l -- {bpf}"
+        'set -e; tmp="$(mktemp)"; '
+        f'sudo -n timeout {duration + capture_seconds_slack} '
+        f'tcpdump --interface any --no-promiscuous-mode -n -w "$tmp" -- {bpf} >/dev/null 2>&1 || true; '
+        f'for t in {targets_sh}; do '
+        r'printf "HIT %s %s\n" "$t" "$(sudo -n tcpdump -r "$tmp" -n dst host "$t" 2>/dev/null | wc -l)"; '
+        'done; '
+        'sudo -n rm -f "$tmp"'
     )
     try:
         completed = subprocess.run(
             ["sys-leaktest-run", "exec", "--", "sh", "-c", remote],
             capture_output=True, text=True, errors="replace",
-            timeout=duration + 40, check=False,
+            timeout=duration + 60, check=False,
         )
     except (subprocess.SubprocessError, OSError) as exc:
         return None, str(exc)
-    ## timeout exits 124 when it stops tcpdump at the deadline -- that is the normal path.
-    if completed.returncode not in (0, 124):
+    if completed.returncode != 0:
         return None, (completed.stderr.strip() or f"capture exit {completed.returncode}")
-    return completed.stdout, None
+    return parse_hit_lines(completed.stdout, targets), None
 
 
 def run_probes(repo, duration):
@@ -144,12 +151,17 @@ def parse_args(argv):
         "--workdir", default="/home/user/private-sources/anon-leak-test",
         help="anon-leak-test checkout path inside anon-whonix",
     )
+    parser.add_argument(
+        "--settle", type=int, default=5,
+        help="seconds to let tcpdump start listening before probing (default: 5)",
+    )
     parser.add_argument("--json", action="store_true", help="emit only JSON")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     import threading
+    import time
 
     args = parse_args(sys.argv[1:] if argv is None else argv)
     targets = tuple(args.targets) if args.targets else DEFAULT_TARGETS
@@ -157,21 +169,22 @@ def main(argv=None):
     capture_out = {}
 
     def _cap():
-        capture_out["text"], capture_out["error"] = run_capture(args.duration, targets)
+        capture_out["hits"], capture_out["error"] = run_capture(args.duration, targets)
 
-    ## Capture and probe concurrently so the probe packets fall inside the capture window.
+    ## Start the capture, let tcpdump come up, THEN probe -- so the probe packets fall
+    ## inside the capture window rather than racing tcpdump's startup.
     cap_thread = threading.Thread(target=_cap)
     cap_thread.start()
+    time.sleep(args.settle)
     run_probes(args.workdir, args.duration)
     cap_thread.join()
 
-    if capture_out.get("text") is None:
+    if capture_out.get("hits") is None:
         verdict = {"status": ERROR,
                    "message": f"gateway capture could not run: {capture_out.get('error')}",
                    "hits": {}}
     else:
-        hits = parse_tcpdump_dst_hits(capture_out["text"], targets)
-        verdict = gateway_verdict(hits)
+        verdict = gateway_verdict(capture_out["hits"])
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
     summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}
