@@ -291,6 +291,22 @@ class CraftPacketTest(unittest.TestCase):
             self.assertEqual(res["status"], alt.ERROR)
             self.assertIn("root", res["message"])
 
+    def test_non_root_gate_precedes_own_ipv4(self):
+        ## Offline builders (sbuild/mock: non-root, no default route) must still get the
+        ## actionable root hint. The privilege gate fires BEFORE own-IPv4 resolution, so
+        ## a raised _own_ipv4 (unreachable route) does not mask it. FAILs pre-reorder.
+        if os.geteuid() != 0:
+            def _boom(_toward):
+                raise OSError("Network is unreachable")
+            saved = alt._own_ipv4
+            alt._own_ipv4 = _boom
+            try:
+                res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+            finally:
+                alt._own_ipv4 = saved
+            self.assertEqual(res["status"], alt.ERROR)
+            self.assertIn("root", res["message"])
+
     def test_private_target_rejected(self):
         res = alt.probe_gateway_craft("10.0.0.1", "198.51.100.99")
         self.assertEqual(res["status"], alt.ERROR)

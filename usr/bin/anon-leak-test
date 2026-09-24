@@ -486,10 +486,11 @@ def probe_gateway_craft(clearnet_ipv4, craft_src):
     if src_obj.version != 4 or src_obj.is_unspecified:
         return result("gateway-craft", ERROR,
                       f"craft-src must be a specific IPv4 (not 0.0.0.0): {craft_src}")
-    try:
-        own_ip = _own_ipv4(clearnet_ipv4)
-    except OSError as exc:
-        return result("gateway-craft", ERROR, f"could not resolve own IPv4: {exc}")
+    ## Privilege is the gating precondition: without cap_net_raw/root nothing can be
+    ## emitted, so gate on the raw socket FIRST -- before any network work -- so a
+    ## non-root caller fails deterministically with the root hint regardless of route
+    ## reachability. An offline builder (no default route) must not mask the root
+    ## cause behind an own-IPv4 resolution error.
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
     except PermissionError:
@@ -497,6 +498,11 @@ def probe_gateway_craft(clearnet_ipv4, craft_src):
                       "raw socket needs root -- run anon-leak-test under sudo")
     except OSError as exc:
         return result("gateway-craft", ERROR, f"raw socket unavailable: {exc}")
+    try:
+        own_ip = _own_ipv4(clearnet_ipv4)
+    except OSError as exc:
+        sock.close()
+        return result("gateway-craft", ERROR, f"could not resolve own IPv4: {exc}")
     ## Emit each vector independently: the Whonix WORKSTATION firewall drops some
     ## outbound protocols (non-TCP) at its OUTPUT chain, which surfaces as EPERM on
     ## send -- that is a defense-in-depth block one layer BEFORE the gateway, not a
