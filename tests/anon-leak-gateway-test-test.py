@@ -170,7 +170,7 @@ class RunProbesReturnTest(unittest.TestCase):
         def boom(*_a, **_k):
             raise FileNotFoundError("anon-whonix-run not on PATH")
         gw.subprocess.run = boom
-        out = gw.run_probes("/tmp/repo", 15)
+        out = gw.run_probes("/no/such/repo", 15)
         self.assertEqual(out, (gw.ERROR, gw.ERROR, {}))
         liveness, craft, detail = out  # must not raise
 

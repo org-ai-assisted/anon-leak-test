@@ -62,7 +62,7 @@ def resolve_targets(cli_targets):
     raw = tuple(cli_targets) if cli_targets else DEFAULT_TARGETS
     if CRAFT_SRC not in raw:
         raw = raw + (CRAFT_SRC,)
-    canonical = []
+    canonical: list[str] = []
     for target in raw:
         try:
             ip = ipaddress.ip_address(target)
