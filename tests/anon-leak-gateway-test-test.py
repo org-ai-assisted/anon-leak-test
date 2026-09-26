@@ -210,6 +210,32 @@ class ResolveTargetsTest(unittest.TestCase):
         self.assertIn("2001:db8::1", targets)
 
 
+class TargetHelpHonestyTest(unittest.TestCase):
+    ## --target only feeds the capture WATCH list (resolve_targets -> BPF filter); it is
+    ## NOT forwarded to the probe battery (run_probes passes no target flags). The help
+    ## must therefore say "watch", not overclaim "probe" (queue #73).
+    def _help_text(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(buf):
+            gw.parse_args(["--help"])
+        return buf.getvalue()
+
+    def test_target_help_does_not_claim_probe(self):
+        text = self._help_text()
+        self.assertIn("--target", text)
+        self.assertNotIn("watch/probe", text)       # the old overclaiming wording
+        self.assertIn("WATCH in the capture", text)  # watch-list only
+
+    def test_target_not_forwarded_to_probes(self):
+        ## The doc honesty above matches behavior: run_probes takes only (repo, duration),
+        ## so custom --target values can never reach the probe command.
+        import inspect
+        params = list(inspect.signature(gw.run_probes).parameters)
+        self.assertEqual(params, ["repo", "duration"])
+
+
 class CraftControlTest(unittest.TestCase):
     def test_craft_warn_counts_as_emitted(self):
         ## gateway-craft reports WARN on a successful emit (its verdict is this capture).

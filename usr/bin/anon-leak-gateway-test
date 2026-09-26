@@ -255,7 +255,11 @@ def parse_args(argv):
     )
     parser.add_argument(
         "--target", action="append", dest="targets",
-        help="clearnet target IP to watch/probe (repeatable); default: the ICMP+NTP defaults",
+        # Feeds the capture WATCH list (resolve_targets -> BPF dst filter) ONLY. The
+        # probe battery is not target-parameterized here (run_probes forwards no target
+        # flags), so do not claim it probes these -- it does not.
+        help="clearnet target IP to WATCH in the capture (repeatable); default: "
+             "the ICMP+NTP defaults",
     )
     parser.add_argument(
         "--duration", type=_min_int(5), default=15,
