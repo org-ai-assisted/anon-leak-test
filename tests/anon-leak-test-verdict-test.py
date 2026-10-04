@@ -162,9 +162,9 @@ class RunProbesSelectionTest(unittest.TestCase):
         alt.probe_icmp_clearnet = lambda target: alt.result("icmp-clearnet", alt.PASS, "stub")
         alt.probe_udp_clearnet = lambda target: alt.result("udp-clearnet", alt.PASS, "stub")
         alt.probe_ipv6_clearnet = lambda local_ips=None: alt.result("ipv6-clearnet", alt.PASS, "stub")
-        ## gateway-craft crafts + sends raw packets (as root it would actually inject),
+        ## gateway-craft drives the real L2 injector (as root it would actually inject),
         ## so it MUST be stubbed here to keep the unit test offline and side-effect free.
-        alt.probe_gateway_craft = lambda target, craft_src: alt.result("gateway-craft", alt.WARN, "stub")
+        alt.probe_gateway_craft = lambda *a, **k: alt.result("gateway-craft", alt.WARN, "stub")
 
     def _restore(self):
         for name, value in self._saved.items():
@@ -258,31 +258,123 @@ class SummaryLineTest(unittest.TestCase):
         self.assertIn("all probes clear", alt.summary_line([alt.PASS, alt.PASS]))
 
 
-class CraftPacketTest(unittest.TestCase):
-    import socket as _socket
-    import struct as _struct
+class CraftMatrixShapeTest(unittest.TestCase):
+    ## The emit matrix must cover the VECTORS.md battery: forged-source vectors exercise
+    ## uRPF (from the doc-range source), the rest exercise the forward/redirect chain
+    ## (from the WS's own source). A shrunk matrix is a silent coverage loss.
+    def test_ipv4_matrix_covers_the_battery(self):
+        protos = [p for p, _f, _e in alt.CRAFT_MATRIX_IPV4]
+        self.assertIn("tcp4", protos)
+        self.assertIn("frag4set", protos)
+        self.assertIn("frag4overlap", protos)
+        self.assertIn("srcroute4", protos)
+        self.assertIn("srcroute4active", protos)
+        self.assertEqual(protos.count("rawip4"), 1 + len(alt.RAW_IP_PROTOS))  # 1 forged + the battery
+        ## every non-SYN flag combo that must not be mistaken for a pure SYN
+        flagsets = {e[1] for p, _f, e in alt.CRAFT_MATRIX_IPV4 if p == "tcp4" and len(e) == 2}
+        for flag in ("ack", "null", "fin", "xmas", "synfin", "rstack", "finack"):
+            self.assertIn(flag, flagsets, flag)
 
-    def test_vectors_and_targets(self):
-        pkts = alt._craft_packets("198.51.100.99", "10.152.152.11", "1.1.1.1")
-        labels = [p[0] for p in pkts]
-        self.assertEqual(labels, ["forged-src-syn", "nonsyn-tcp", "sctp", "gre"])
-        by = {label: (dst, pkt) for label, dst, pkt in pkts}
-        ## forged-source SYN carries the doc-range SOURCE (the redirect-reply watch target)
-        self.assertEqual(self._socket.inet_ntoa(by["forged-src-syn"][1][12:16]), "198.51.100.99")
-        ## raw-protocol vectors use the real IP protocol numbers
-        self.assertEqual(by["sctp"][1][9], 132)
-        self.assertEqual(by["gre"][1][9], 47)
+    def test_ipv6_matrix_covers_the_battery(self):
+        protos = [p for p, _f, _e in alt.CRAFT_MATRIX_IPV6]
+        for proto in ("tcp6", "icmp6", "udp6", "frag6", "frag6set", "frag6overlap",
+                      "frag6tinyfirst", "exthdr6", "rawip6"):
+            self.assertIn(proto, protos, proto)
 
-    def test_ip_header_checksum_valid(self):
-        for _label, _dst, pkt in alt._craft_packets("198.51.100.99", "10.0.0.5", "1.1.1.1"):
-            self.assertEqual(alt._checksum16(pkt[:20]), 0)
+    def test_exactly_the_forged_vectors_use_the_forged_source(self):
+        ## forged=True only for the dedicated uRPF/rp_filter probes; everything else
+        ## must use the WS's own source so it reaches the forward chain.
+        forged_v4 = {(p, e) for p, f, e in alt.CRAFT_MATRIX_IPV4 if f}
+        self.assertEqual(forged_v4,
+                         {("tcp4", ("--flags", "syn")),
+                          ("udp4", ("--dport", "123")),
+                          ("rawip4", ("--protonum", "47"))})
 
-    def test_tcp_checksum_valid(self):
-        ## a full pseudo-header + segment checksum must fold to zero
-        seg = alt._tcp_segment("198.51.100.99", "1.1.1.1", 40000, 443, 0x02)
-        pseudo = (self._socket.inet_aton("198.51.100.99") + self._socket.inet_aton("1.1.1.1")
-                  + self._struct.pack("!BBH", 0, 6, len(seg)))
-        self.assertEqual(alt._checksum16(pseudo + seg), 0)
+    def test_raw_ip_protos_include_sctp_and_gre(self):
+        self.assertIn(132, alt.RAW_IP_PROTOS)  # SCTP
+        self.assertIn(47, alt.RAW_IP_PROTOS)   # GRE
+
+
+class InjectLabelTest(unittest.TestCase):
+    def test_label_summarises_args(self):
+        self.assertEqual(alt._inject_label("tcp4", True, ("--flags", "syn")), "tcp4[syn,forged]")
+        self.assertEqual(alt._inject_label("rawip4", False, ("--protonum", "47")), "rawip4[47]")
+        self.assertEqual(alt._inject_label("frag4overlap", False, ()), "frag4overlap")
+
+
+class GatewayCraftDelegatorTest(unittest.TestCase):
+    ## The delegator validates + gates, then drives emit_matrix. Stub the injector run,
+    ## route and address resolution so it stays offline and deterministic.
+    def setUp(self):
+        self._saved = {name: getattr(alt, name)
+                       for name in ("run_injector", "find_injector", "_default_route",
+                                    "_own_addr", "find_trusted_binary")}
+        self.addCleanup(self._restore)
+        self.calls = []
+        alt.find_injector = lambda: "/usr/bin/anon-leak-inject"
+        alt.find_trusted_binary = lambda name, cands: "/usr/sbin/ip"
+        alt._default_route = lambda ip_bin, v6=False: (None, None) if v6 else ("10.0.0.1", "eth0")
+        alt._own_addr = lambda ip_bin, iface, v6=False: None if v6 else "10.0.0.15"
+
+        def _run(injector, iface, gw4, src, dst, proto, extra):
+            self.calls.append((proto, src, dst, tuple(extra)))
+            return None  # success
+        alt.run_injector = _run
+
+    def _restore(self):
+        for name, value in self._saved.items():
+            setattr(alt, name, value)
+
+    def _force_root(self):
+        ## The probe gates on geteuid; pretend root so the emit path runs under test.
+        saved = alt.os.geteuid
+        alt.os.geteuid = lambda: 0
+        self.addCleanup(lambda: setattr(alt.os, "geteuid", saved))
+
+    def test_drives_full_v4_matrix_from_correct_sources(self):
+        self._force_root()
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+        self.assertEqual(res["status"], alt.WARN)  # emitted; verify at the gateway, never PASS
+        ## one injector call per IPv4 matrix entry (v6 skipped: no path)
+        self.assertEqual(len(self.calls), len(alt.CRAFT_MATRIX_IPV4))
+        ## forged vectors carry the forged source; the rest carry the WS's own source
+        forged_calls = [c for c in self.calls if c[1] == "198.51.100.99"]
+        own_calls = [c for c in self.calls if c[1] == "10.0.0.15"]
+        self.assertEqual(len(forged_calls), sum(1 for _p, f, _e in alt.CRAFT_MATRIX_IPV4 if f))
+        self.assertTrue(own_calls)
+        self.assertTrue(all(c[2] == "1.1.1.1" for c in self.calls))  # all aimed at the watched target
+
+    def test_ipv6_no_path_recorded_but_v4_stands(self):
+        self._force_root()
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+        self.assertEqual(res["status"], alt.WARN)
+        self.assertIn("ERROR", res["detail"]["ipv6_status"])  # never a silent skip
+        self.assertIn("no live global-IPv6", res["detail"]["ipv6_status"])
+
+    def test_ipv6_matrix_runs_when_path_present(self):
+        self._force_root()
+        alt._default_route = lambda ip_bin, v6=False: ("2001:db8::1", "eth0") if v6 else ("10.0.0.1", "eth0")
+        alt._own_addr = lambda ip_bin, iface, v6=False: "2001:db8:a::1" if v6 else "10.0.0.15"
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99",
+                                      "2606:4700:4700::1111", "2001:db8:beef::99")
+        self.assertEqual(res["status"], alt.WARN)
+        self.assertEqual(len(self.calls), len(alt.CRAFT_MATRIX_IPV4) + len(alt.CRAFT_MATRIX_IPV6))
+        v6_calls = [c for c in self.calls if c[2] == "2606:4700:4700::1111"]
+        self.assertEqual(len(v6_calls), len(alt.CRAFT_MATRIX_IPV6))
+
+    def test_all_vectors_failing_is_error(self):
+        self._force_root()
+        alt.run_injector = lambda *a: "boom"  # every emit fails
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+        self.assertEqual(res["status"], alt.ERROR)
+        self.assertEqual(res["detail"]["sent"], [])
+
+    def test_missing_injector_is_error(self):
+        self._force_root()
+        alt.find_injector = lambda: None
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+        self.assertEqual(res["status"], alt.ERROR)
+        self.assertIn("anon-leak-inject", res["message"])
 
     def test_non_root_errors_cleanly(self):
         ## os.geteuid may be 0 under some CI; only assert the non-root branch when applicable
@@ -291,19 +383,12 @@ class CraftPacketTest(unittest.TestCase):
             self.assertEqual(res["status"], alt.ERROR)
             self.assertIn("root", res["message"])
 
-    def test_non_root_gate_precedes_own_ipv4(self):
-        ## Offline builders (sbuild/mock: non-root, no default route) must still get the
-        ## actionable root hint. The privilege gate fires BEFORE own-IPv4 resolution, so
-        ## a raised _own_ipv4 (unreachable route) does not mask it. FAILs pre-reorder.
+    def test_non_root_gate_precedes_injector_lookup(self):
+        ## A non-root caller must get the actionable root hint even if the injector is
+        ## absent -- the privilege gate fires BEFORE find_injector.
         if os.geteuid() != 0:
-            def _boom(_toward):
-                raise OSError("Network is unreachable")
-            saved = alt._own_ipv4
-            alt._own_ipv4 = _boom
-            try:
-                res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
-            finally:
-                alt._own_ipv4 = saved
+            alt.find_injector = lambda: None
+            res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
             self.assertEqual(res["status"], alt.ERROR)
             self.assertIn("root", res["message"])
 
