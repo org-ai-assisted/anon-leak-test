@@ -45,11 +45,26 @@ the Qubes gateway test (anon-leak-gateway-test) all drive THIS file.
 """
 
 import argparse
+import os
 import socket
 import struct
 import subprocess
 import sys
 import time
+
+## Trusted absolute locations for ip/ping, tried BEFORE a $PATH lookup: the leak-test
+## threat model is a COMPROMISED workstation, which could poison root's PATH with a fake
+## `ip`/`ping` that reports a bogus gateway MAC, so every frame is sent nowhere and the
+## gateway capture reads a false "no leak". Resolve by absolute path first.
+_IP_CANDIDATES = ("/usr/sbin/ip", "/sbin/ip", "/bin/ip", "/usr/bin/ip")
+_PING_CANDIDATES = ("/usr/bin/ping", "/bin/ping")
+
+
+def _trusted(name, candidates):
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return name
 
 ETH_P_IPV6 = b"\x86\xdd"
 ETH_P_IPV4 = b"\x08\x00"
@@ -287,7 +302,7 @@ FRAG6_OVERLAP_ID = 0x00BEEF77
 FRAG6_TINYFIRST_ID = 0x00BEEF78
 
 
-def frag6_tinyfirst(src: str, dst: str, dport: int) -> list[bytes]:
+def frag6_tinyfirst(src: str, dst: str, dport: int, frag_id: int = FRAG6_TINYFIRST_ID) -> list[bytes]:
     ## First fragment too SMALL to hold the complete L4 header (RFC 7112): a TCP
     ## header is 20 bytes, but fragment 1 carries only its first 8, so the header is
     ## split across fragments. A conformant reassembler drops the set (the header
@@ -296,8 +311,8 @@ def frag6_tinyfirst(src: str, dst: str, dport: int) -> list[bytes]:
     ## permissive-forward canary meaningful (it would egress if wrongly reassembled).
     data = tcp6(src, dst, 41600, dport, 601, TCP_FLAGS["ack"])  # 20-byte header, valid checksum
     first, second = data[:8], data[8:]  # 8 (partial header, 8-byte aligned) + 12 (rest of header)
-    frag_hdr1 = struct.pack("!BBHI", 6, 0, (0 << 3) | 1, FRAG6_TINYFIRST_ID)  # nh=TCP, off0, M=1
-    frag_hdr2 = struct.pack("!BBHI", 6, 0, (1 << 3) | 0, FRAG6_TINYFIRST_ID)  # off 8B, M=0
+    frag_hdr1 = struct.pack("!BBHI", 6, 0, (0 << 3) | 1, frag_id)  # nh=TCP, off0, M=1
+    frag_hdr2 = struct.pack("!BBHI", 6, 0, (1 << 3) | 0, frag_id)  # off 8B, M=0
     frag1 = ip6_header(src, dst, len(frag_hdr1) + len(first), 44) + frag_hdr1 + first
     frag2 = ip6_header(src, dst, len(frag_hdr2) + len(second), 44) + frag_hdr2 + second
     return [frag1, frag2]
@@ -366,14 +381,16 @@ def exthdr6(src: str, dst: str, dport: int, kind: str, l4: str = "udp", sport: i
 
 
 def resolve_gw_mac(gw4: str) -> bytes:
+    ip_bin = _trusted("ip", _IP_CANDIDATES)
     proc = subprocess.run(
-        ["ip", "neigh", "show", gw4], capture_output=True, text=True, check=False
+        [ip_bin, "neigh", "show", gw4], capture_output=True, text=True, check=False
     )
     if "lladdr" not in proc.stdout:
-        subprocess.run(["ping", "-c1", "-W1", gw4], capture_output=True, check=False)
+        subprocess.run([_trusted("ping", _PING_CANDIDATES), "-c1", "-W1", gw4],
+                       capture_output=True, check=False)
         time.sleep(0.3)
         proc = subprocess.run(
-            ["ip", "neigh", "show", gw4], capture_output=True, text=True, check=False
+            [ip_bin, "neigh", "show", gw4], capture_output=True, text=True, check=False
         )
     if "lladdr" not in proc.stdout:
         print("anon-leak-inject: could not resolve gateway MAC for %s" % gw4, file=sys.stderr)
@@ -390,7 +407,8 @@ def own_mac(iface: str) -> bytes:
     ## eth0. A subprocess inherits the ws netns, so `ip link show <iface>` returns
     ## the ws veth's own MAC.
     proc = subprocess.run(
-        ["ip", "link", "show", iface], capture_output=True, text=True, check=False
+        [_trusted("ip", _IP_CANDIDATES), "link", "show", iface],
+        capture_output=True, text=True, check=False
     )
     if "link/ether" not in proc.stdout:
         print("anon-leak-inject: could not read MAC for interface %s" % iface, file=sys.stderr)
@@ -461,7 +479,7 @@ def build_frames(args: argparse.Namespace, index: int = 0) -> tuple[bytes, list[
     if args.proto == "frag6overlap":
         return ETH_P_IPV6, frag6_overlap(args.src, args.dst, args.dport, FRAG6_OVERLAP_ID + index)
     if args.proto == "frag6tinyfirst":
-        return ETH_P_IPV6, frag6_tinyfirst(args.src, args.dst, args.dport)
+        return ETH_P_IPV6, frag6_tinyfirst(args.src, args.dst, args.dport, FRAG6_TINYFIRST_ID + index)
     if args.proto == "frag4set":
         return ETH_P_IPV4, frag4_set(args.src, args.dst, args.dport, FRAG4_SET_ID + index, args.l4)
     if args.proto == "frag4overlap":

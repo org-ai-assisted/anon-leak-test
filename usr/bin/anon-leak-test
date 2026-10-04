@@ -610,9 +610,20 @@ def probe_gateway_craft(clearnet_ipv4, craft_src, clearnet_ipv6=DEFAULT_CLEARNET
     gw6, iface6 = _default_route(ip_bin, v6=True)
     own_ip6 = _own_addr(ip_bin, iface6, v6=True) if iface6 else None
     if gw6 and iface6 and own_ip6:
+        try:
+            src6_obj = ipaddress.ip_address(craft_src6)
+        except ValueError:
+            src6_obj = None
         if not ipv6_is_global(clearnet_ipv6):
             ipv6_status = f"ERROR: v6 target not a global IPv6: {clearnet_ipv6}"
+        elif src6_obj is None or src6_obj.version != 6 or src6_obj.is_unspecified:
+            ## Validate the forged v6 source like the v4 craft_src -- an invalid value
+            ## would crash the injector's inet_pton and be silently downgraded to "failed".
+            ipv6_status = f"ERROR: invalid craft-src6 (not a specific IPv6): {craft_src6}"
         else:
+            ## Single internal NIC (Whonix WS / the netns model): the v6 gateway is the
+            ## SAME box as gw4, so resolving its MAC via gw4 (IPv4 neigh) is correct. A host
+            ## with asymmetric v4/v6 routing would need a distinct v6 gateway; not our topology.
             sent6, failed6 = emit_matrix(injector, iface6, gw4, CRAFT_MATRIX_IPV6,
                                          own_ip6, craft_src6, clearnet_ipv6)
             sent += sent6

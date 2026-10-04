@@ -398,7 +398,7 @@ class GatewayCraftDelegatorTest(unittest.TestCase):
 
     def test_craft_src_unspecified_rejected(self):
         ## 0.0.0.0 is not forged -- the kernel inserts the host's real address.
-        res = alt.probe_gateway_craft("1.1.1.1", "0.0.0.0")
+        res = alt.probe_gateway_craft("1.1.1.1", "0.0.0.0")  # nosec B104
         self.assertEqual(res["status"], alt.ERROR)
 
     def test_craft_src_shorthand_rejected(self):
