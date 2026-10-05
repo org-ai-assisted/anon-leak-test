@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import os
 import unittest
+from unittest import mock
 from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,32 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
         res = self._c({"ice_candidates": "oops", "tor_check": TOR_EXIT})
         ## no routable candidate derivable -> falls through to the (passing) Tor-exit verdict
         self.assertEqual(res["status"], alt.PASS)
+
+
+class FindBrowserTest(unittest.TestCase):
+    ## find_browser order: ANON_LEAK_BROWSER override > first existing absolute candidate >
+    ## $PATH lookup of torbrowser/firefox-esr/firefox (so a `torbrowser` not at /usr/bin is found).
+    def _run(self, env=None, exists=(), which_map=None):
+        which_map = which_map or {}
+        with mock.patch.dict(alt.os.environ, env or {}, clear=True), \
+             mock.patch.object(alt.os.path, "exists", lambda p: p in exists), \
+             mock.patch.object(alt.shutil, "which", lambda n: which_map.get(n)):
+            return alt.find_browser()
+
+    def test_env_override_wins(self):
+        self.assertEqual(self._run(env={"ANON_LEAK_BROWSER": "/opt/tb/firefox"},
+                                   exists=("/usr/bin/torbrowser",)), "/opt/tb/firefox")
+
+    def test_absolute_candidate(self):
+        self.assertEqual(self._run(exists=("/usr/bin/torbrowser",)), "/usr/bin/torbrowser")
+
+    def test_path_search_finds_torbrowser(self):
+        ## the WS case: torbrowser on PATH but not at /usr/bin -> found via which, not missed.
+        self.assertEqual(self._run(which_map={"torbrowser": "/usr/local/bin/torbrowser"}),
+                         "/usr/local/bin/torbrowser")
+
+    def test_none_when_absent(self):
+        self.assertIsNone(self._run())
 
 
 if __name__ == "__main__":

@@ -668,9 +668,28 @@ def gather_local_ips():
 
 ## --- app/browser layer: the opt-in browser-webrtc probe ------------------------------------
 
-## Tor Browser's firefox is tried before a $PATH lookup; override with ANON_LEAK_BROWSER. Tor
+## Tor Browser's launcher is tried before a $PATH lookup; override with ANON_LEAK_BROWSER. Tor
 ## Browser DISABLES WebRTC by default, so the usual (secure) result is "no routable candidate".
 BROWSER_CANDIDATES = ("/usr/bin/torbrowser", "/usr/bin/firefox-esr", "/usr/bin/firefox")
+## PATH names tried (torbrowser first: Whonix's Tor Browser launcher, wherever it is installed).
+BROWSER_PATH_NAMES = ("torbrowser", "firefox-esr", "firefox")
+
+
+def find_browser():
+    """Locate the WS browser: ANON_LEAK_BROWSER override, else the first existing absolute
+    candidate, else a $PATH lookup of the known launcher names (so a `torbrowser` not at
+    /usr/bin is still found). None if nothing is available."""
+    env = os.environ.get("ANON_LEAK_BROWSER")
+    if env:
+        return env
+    for candidate in BROWSER_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
+    for name in BROWSER_PATH_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 ## Whonix-Workstation's FIXED internal network: identical on every WS, so a WebRTC candidate on
 ## it reveals nothing identifying. Any OTHER address (a public IP, or the host's real LAN) exposed
@@ -773,7 +792,7 @@ def probe_browser_webrtc(local_ips=None, timeout=90):
     is ERROR (inconclusive), never a clean PASS. The harness + its result POST are served from a
     localhost collector (same-origin, no CORS). Opt-in + slow: needs a browser in the WS.
     """
-    browser = os.environ.get("ANON_LEAK_BROWSER") or find_trusted_binary("firefox", BROWSER_CANDIDATES)
+    browser = find_browser()
     if not browser:
         return result("browser-webrtc", ERROR,
                       "no browser found (set ANON_LEAK_BROWSER to the Tor Browser firefox)")
