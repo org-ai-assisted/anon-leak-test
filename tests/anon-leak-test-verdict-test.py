@@ -151,7 +151,7 @@ class RunProbesSelectionTest(unittest.TestCase):
         self._saved = {}
         names = ("gather_local_ips", "probe_enumerate", "probe_tor_confirm",
                  "probe_icmp_clearnet", "probe_udp_clearnet", "probe_ipv6_clearnet",
-                 "probe_gateway_craft")
+                 "probe_gateway_craft", "probe_browser_webrtc")
         for name in names:
             self._saved[name] = getattr(alt, name)
         self.addCleanup(self._restore)
@@ -165,6 +165,9 @@ class RunProbesSelectionTest(unittest.TestCase):
         ## gateway-craft drives the real L2 injector (as root it would actually inject),
         ## so it MUST be stubbed here to keep the unit test offline and side-effect free.
         alt.probe_gateway_craft = lambda *a, **k: alt.result("gateway-craft", alt.WARN, "stub")
+        ## browser-webrtc drives a headless browser (slow, side-effecting) -- stub it so the
+        ## run-order test never launches a real browser.
+        alt.probe_browser_webrtc = lambda local_ips=None: alt.result("browser-webrtc", alt.PASS, "stub")
 
     def _restore(self):
         for name, value in self._saved.items():
@@ -410,6 +413,12 @@ class GatewayCraftDelegatorTest(unittest.TestCase):
         ## correlated-only: a standalone run must not fire it (no self-verifiable reply)
         self.assertNotIn("gateway-craft", alt.DEFAULT_PROBES)
         self.assertIn("gateway-craft", alt.PROBE_ORDER)
+
+    def test_browser_webrtc_is_opt_in_and_last(self):
+        ## needs a browser in the WS + is slow: opt-in (not default), and runs LAST.
+        self.assertNotIn("browser-webrtc", alt.DEFAULT_PROBES)
+        self.assertIn("browser-webrtc", alt.PROBE_ORDER)
+        self.assertEqual(alt.PROBE_ORDER[-1], "browser-webrtc")
 
     def test_watched_emitters_run_before_tor_confirm(self):
         ## the crafted/watched-target packets must fire before the slow tor-confirm so

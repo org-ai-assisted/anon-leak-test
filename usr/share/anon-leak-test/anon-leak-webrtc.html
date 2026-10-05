@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>anon-leak-webrtc</title>
+</head>
+<body>
+<pre id="status">running</pre>
+<script>
+// App/browser-layer leak harness for anon-leak-test's browser-webrtc probe. Served by the
+// probe's localhost collector (same-origin, so the POST back needs no CORS). Gathers WebRTC ICE
+// candidates (a STUN server forces a server-reflexive candidate that would reveal the public IP
+// if WebRTC is NOT locked down -- Tor Browser disables WebRTC, which is the secure state), does a
+// doileak-style exit-IP check over the browser's own (Tor) path, and POSTs the JSON result.
+(async function () {
+  "use strict";
+  const params = new URL(location.href).searchParams;
+  const report = params.get("report") || "/report";
+  const stun = params.get("stun") || "stun:stun.l.google.com:19302";
+  const torCheckUrl = params.get("torcheck") || "https://check.torproject.org/api/ip";
+  const out = { ice_candidates: [], tor_check: null, webrtc_supported: false, errors: [] };
+
+  try {
+    if (typeof RTCPeerConnection !== "undefined") {
+      out.webrtc_supported = true;
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: stun }] });
+      pc.createDataChannel("probe");
+      const seen = new Set();
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; resolve(); } };
+        pc.onicecandidate = (e) => {
+          if (!e.candidate) return done();          // null candidate = gathering complete
+          const c = e.candidate;
+          let addr = c.address || "";
+          if (!addr && c.candidate) addr = (c.candidate.split(" ")[4] || "");
+          if (addr) seen.add(addr);
+        };
+        pc.createOffer()
+          .then((o) => pc.setLocalDescription(o))
+          .catch((err) => { out.errors.push("offer: " + err); done(); });
+        setTimeout(done, 5000);                     // bound gathering
+      });
+      out.ice_candidates = Array.from(seen);
+      try { pc.close(); } catch (e) { /* ignore */ }
+    }
+  } catch (err) { out.errors.push("webrtc: " + err); }
+
+  try {
+    const resp = await fetch(torCheckUrl, { cache: "no-store" });
+    out.tor_check = await resp.json();
+  } catch (err) { out.errors.push("torcheck: " + err); }
+
+  try {
+    await fetch(report, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(out),
+      keepalive: true,
+    });
+    document.getElementById("status").textContent = "reported";
+  } catch (err) {
+    document.getElementById("status").textContent = "report-failed: " + err;
+  }
+  try { window.close(); } catch (e) { /* headless may refuse */ }
+})();
+</script>
+</body>
+</html>
