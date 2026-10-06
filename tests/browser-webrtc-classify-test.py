@@ -119,5 +119,26 @@ class FindBrowserTest(unittest.TestCase):
         self.assertIsNone(self._run())
 
 
+class BrowserTimeoutTest(unittest.TestCase):
+    ## browser_timeout: explicit arg wins; else ANON_LEAK_BROWSER_TIMEOUT (positive int); else default.
+    def _t(self, env=None, explicit=None):
+        with mock.patch.dict(alt.os.environ, env or {}, clear=True):
+            return alt.browser_timeout(explicit)
+
+    def test_default(self):
+        self.assertEqual(self._t(), 120)
+
+    def test_env_override(self):
+        self.assertEqual(self._t(env={"ANON_LEAK_BROWSER_TIMEOUT": "300"}), 300)
+
+    def test_explicit_wins_over_env(self):
+        self.assertEqual(self._t(env={"ANON_LEAK_BROWSER_TIMEOUT": "300"}, explicit=45), 45)
+
+    def test_garbage_env_falls_back(self):
+        self.assertEqual(self._t(env={"ANON_LEAK_BROWSER_TIMEOUT": "nope"}), 120)
+        self.assertEqual(self._t(env={"ANON_LEAK_BROWSER_TIMEOUT": "0"}), 120)
+        self.assertEqual(self._t(env={"ANON_LEAK_BROWSER_TIMEOUT": "-5"}), 120)
+
+
 if __name__ == "__main__":
     unittest.main()

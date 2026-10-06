@@ -43,6 +43,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 ## Overridable clearnet targets for the non-HTTP probes.
@@ -785,13 +786,31 @@ def _collector_handler(harness_bytes, result_box, done_event):
     return Handler
 
 
-def probe_browser_webrtc(local_ips=None, timeout=90):
+def browser_timeout(explicit=None):
+    """Seconds to wait for the browser to report. ANON_LEAK_BROWSER_TIMEOUT overrides the default;
+    a through-Tor check.torproject.org fetch can be slow on a cold circuit, so the default is
+    generous. An explicit arg (tests) wins over the env."""
+    if explicit is not None:
+        return explicit
+    env = os.environ.get("ANON_LEAK_BROWSER_TIMEOUT")
+    if env:
+        try:
+            value = int(env)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return 120
+
+
+def probe_browser_webrtc(local_ips=None, timeout=None):
     """Drive the Workstation browser (headless) through the harness and classify its report.
 
     Fail-closed: a missing browser / harness, a browser that never reports, or malformed data
     is ERROR (inconclusive), never a clean PASS. The harness + its result POST are served from a
     localhost collector (same-origin, no CORS). Opt-in + slow: needs a browser in the WS.
     """
+    timeout = browser_timeout(timeout)
     browser = find_browser()
     if not browser:
         return result("browser-webrtc", ERROR,
@@ -819,12 +838,17 @@ def probe_browser_webrtc(local_ips=None, timeout=90):
     url = f"http://127.0.0.1:{port}/?report=/report"
     proc = None
     reported = False
+    ## Capture the browser's own stdout+stderr: on a no-report timeout it is the ONLY signal of
+    ## WHY (launcher rejected --headless, could not reach the loopback collector, crashed), so it
+    ## is surfaced in the ERROR detail instead of discarded.
+    browser_log = tempfile.TemporaryFile(mode="w+b")
     try:
         proc = subprocess.Popen([browser, "--headless", url],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdout=browser_log, stderr=subprocess.STDOUT)
         reported = done_event.wait(timeout)
     except (subprocess.SubprocessError, OSError) as exc:
-        return result("browser-webrtc", ERROR, f"browser could not run: {exc}")
+        return result("browser-webrtc", ERROR, f"browser could not run: {exc}",
+                      {"browser": browser})
     finally:
         if proc is not None:
             proc.terminate()
@@ -835,8 +859,15 @@ def probe_browser_webrtc(local_ips=None, timeout=90):
         server.shutdown()
 
     if not reported:
+        tail = ""
+        try:
+            browser_log.seek(0)
+            tail = browser_log.read().decode("utf-8", "replace")[-4000:]
+        except OSError:
+            pass
         return result("browser-webrtc", ERROR,
-                      f"browser did not report within {timeout}s -- inconclusive")
+                      f"browser did not report within {timeout}s -- inconclusive",
+                      {"browser": browser, "url": url, "browser_log_tail": tail})
     try:
         data = json.loads((result_box.get("body") or b"").decode("utf-8", "replace"))
     except ValueError as exc:
