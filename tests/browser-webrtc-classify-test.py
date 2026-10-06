@@ -6,9 +6,10 @@
 ## AI-Assisted
 
 ## Pure-logic unit tests for classify_browser_webrtc (the app/browser-layer probe's verdict):
-## a routable WebRTC ICE candidate is a LEAK, a non-Tor browser exit is a LEAK, WebRTC disabled
-## (Tor Browser default -> no routable candidate) + a Tor exit is the SECURE state (PASS), and
-## malformed / absent data is inconclusive (ERROR), never a silent PASS. No network, no browser.
+## a routable WebRTC ICE candidate is a LEAK, a PRESENT non-Tor browser exit is a LEAK, WebRTC
+## disabled (Tor Browser default -> no routable candidate) is the SECURE state (PASS) even without
+## an in-browser exit check (CORS-blocked + redundant with the network-layer tor-confirm); only a
+## non-dict payload is inconclusive (ERROR), never a silent PASS. No network, no browser.
 
 import importlib.machinery
 import importlib.util
@@ -78,9 +79,16 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
                       local_ips={"203.0.113.7"})
         self.assertEqual(res["status"], alt.FAIL)
 
-    def test_missing_tor_check_is_inconclusive(self):
-        res = self._c({"ice_candidates": []})
-        self.assertEqual(res["status"], alt.ERROR)
+    def test_missing_tor_check_passes_on_clean_webrtc(self):
+        ## The in-browser exit check is CORS-blocked + redundant with the network-layer tor-confirm;
+        ## a clean WebRTC result (no routable candidate) is the secure state, not inconclusive.
+        res = self._c({"ice_candidates": [], "webrtc_supported": False})
+        self.assertEqual(res["status"], alt.PASS)
+
+    def test_exposed_candidate_fails_even_without_tor_check(self):
+        ## A real WebRTC host-IP leak is still a FAIL regardless of the (absent) exit check.
+        res = self._c({"ice_candidates": ["8.8.8.8"]})
+        self.assertEqual(res["status"], alt.FAIL)
 
     def test_non_dict_is_inconclusive(self):
         self.assertEqual(self._c(None)["status"], alt.ERROR)

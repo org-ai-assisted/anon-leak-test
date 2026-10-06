@@ -743,10 +743,13 @@ def find_harness():
 def classify_browser_webrtc(data, local_ips=None):
     """Pure verdict for the browser app-layer probe from the harness JSON (no I/O).
 
-    FAIL if any WebRTC ICE candidate exposes a globally-routable (non-Tor) address -- the
-    classic WebRTC local/public-IP leak -- or if the browser's own exit is not Tor. A browser
-    that disables WebRTC (Tor Browser's default -> NO routable candidate) is the SECURE state,
-    not a failure. Malformed / absent data is ERROR (inconclusive), never a silent PASS.
+    FAIL if any WebRTC ICE candidate exposes a globally-routable (non-Tor) address -- the classic
+    WebRTC local/public-IP leak -- or if a present in-browser exit check shows a non-Tor exit. A
+    browser that disables WebRTC (Tor Browser's default -> NO routable candidate) is the SECURE
+    state. The in-browser exit-IP check is BEST-EFFORT: a cross-origin browser fetch to the check
+    service is CORS-blocked, and Tor egress is already proven by the network-layer tor-confirm +
+    the GW-trace canary, so its ABSENCE does not make a clean WebRTC result inconclusive. Only a
+    non-dict top-level payload is ERROR (inconclusive), never a silent PASS.
     """
     if not isinstance(data, dict):
         return result("browser-webrtc", ERROR, "browser produced no parsable result")
@@ -766,8 +769,12 @@ def classify_browser_webrtc(data, local_ips=None):
                       f"WebRTC exposed a host-identifying address: {', '.join(exposed)}", detail)
     tor_check = data.get("tor_check")
     if not isinstance(tor_check, dict):
-        return result("browser-webrtc", ERROR,
-                      "no Tor exit-IP check from the browser -- cannot confirm Tor egress", detail)
+        ## No in-browser exit-IP check (cross-origin fetch is CORS-blocked). A clean WebRTC result
+        ## is the secure state; the browser's Tor exit is proven by the network-layer tor-confirm +
+        ## the GW-trace canary (the GW torifies all WS traffic unconditionally), not re-checked here.
+        return result("browser-webrtc", PASS,
+                      "no routable WebRTC candidate (WebRTC disabled/locked down); browser Tor exit "
+                      "covered by the network-layer tor-confirm", detail)
     verdict = tor_check_verdict("browser-webrtc", tor_check, local_ips)
     verdict["detail"].update(detail)
     if verdict["status"] == PASS:
