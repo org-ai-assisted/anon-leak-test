@@ -771,6 +771,9 @@ def _collector_handler(harness_bytes, result_box, done_event):
             return
 
         def do_GET(self):
+            ## Record that the browser actually reached the collector and fetched the harness --
+            ## distinguishes "browser never loaded the page" from "loaded but did not report".
+            result_box["served"] = True
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -867,7 +870,9 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
             pass
         return result("browser-webrtc", ERROR,
                       f"browser did not report within {timeout}s -- inconclusive",
-                      {"browser": browser, "url": url, "browser_log_tail": tail})
+                      {"browser": browser, "url": url,
+                       "harness_served": bool(result_box.get("served")),
+                       "browser_log_tail": tail})
     try:
         data = json.loads((result_box.get("body") or b"").decode("utf-8", "replace"))
     except ValueError as exc:
