@@ -873,7 +873,12 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
         tail = ""
         try:
             browser_log.seek(0)
-            tail = browser_log.read().decode("utf-8", "replace")[-4000:]
+            raw = browser_log.read().decode("utf-8", "replace")
+            ## Drop Tor Browser's first-run profile-copy spam (~40 lines copying /var/cache/tb-binary
+            ## into ~/.tb) so it does not crowd out the meaningful post-launch output.
+            kept = [ln for ln in raw.splitlines()
+                    if "/var/cache/tb-binary" not in ln and "/.tb/tor-browser" not in ln]
+            tail = "\n".join(kept[-80:])
         except OSError:
             pass
         return result("browser-webrtc", ERROR,
