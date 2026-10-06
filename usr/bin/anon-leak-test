@@ -247,7 +247,7 @@ def extract_json_object(text):
     return obj
 
 
-def fetch_tor_check(timeout=40, force_ipv6=False):
+def fetch_tor_check(timeout=40, force_ipv6=False, attempts=3):
     """GET the check.torproject.org IP API via curl; return (payload_dict, error_str).
 
     curl is used rather than urllib because Whonix routes DNS through Tor: curl's
@@ -257,6 +257,11 @@ def fetch_tor_check(timeout=40, force_ipv6=False):
     is transparently routed), so --noproxy breaks the IPv6 probe (curl then cannot even
     resolve the A-only check host). curl is resolved by absolute path first, so a
     poisoned PATH cannot swap in a fake and fake the verdict.
+
+    Retry a few times (at the Python level, not curl's version-specific --retry-all-errors):
+    a through-Tor TLS fetch to check.torproject.org transiently fails ("unexpected eof while
+    reading", circuit drop) on a cold/churning circuit; a brief backoff usually recovers. Still
+    fail-closed -- returns the last error (never a fabricated pass) once attempts are exhausted.
     """
     curl_bin = find_trusted_binary("curl", CURL_CANDIDATES)
     if curl_bin is None:
@@ -266,19 +271,27 @@ def fetch_tor_check(timeout=40, force_ipv6=False):
     if force_ipv6:
         cmd.append("--ipv6")
     cmd += ["--", TOR_CHECK_URL]
-    try:
-        completed = subprocess.run(
-            cmd, capture_output=True, text=True, errors="replace",
-            timeout=timeout + 15, check=False,
-        )
-    except (subprocess.SubprocessError, OSError) as exc:
-        return None, str(exc)
-    if completed.returncode != 0:
-        return None, (completed.stderr.strip() or f"curl exit {completed.returncode}")
-    try:
-        return extract_json_object(completed.stdout), None
-    except ValueError as exc:
-        return None, str(exc)
+    last_error = "no attempt made"
+    for attempt in range(max(1, attempts)):
+        if attempt:
+            time.sleep(3)
+        try:
+            completed = subprocess.run(
+                cmd, capture_output=True, text=True, errors="replace",
+                timeout=timeout + 15, check=False,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            last_error = str(exc)
+            continue
+        if completed.returncode != 0:
+            last_error = completed.stderr.strip() or f"curl exit {completed.returncode}"
+            continue
+        try:
+            return extract_json_object(completed.stdout), None
+        except ValueError as exc:
+            last_error = str(exc)
+            continue
+    return None, f"{last_error} (after {max(1, attempts)} attempts)"
 
 
 def tor_check_verdict(name, payload, local_ips=None):

@@ -15,6 +15,7 @@ import importlib.util
 import os
 import unittest
 from typing import Any
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI_PATH = os.path.join(HERE, "..", "usr", "bin", "anon-leak-test")
@@ -427,6 +428,38 @@ class GatewayCraftDelegatorTest(unittest.TestCase):
         self.assertLess(order.index("gateway-craft"), order.index("tor-confirm"))
         self.assertLess(order.index("icmp-clearnet"), order.index("tor-confirm"))
         self.assertLess(order.index("udp-clearnet"), order.index("tor-confirm"))
+
+
+def _curl_result(returncode, stdout="", stderr=""):
+    return type("R", (), {"returncode": returncode, "stdout": stdout, "stderr": stderr})()
+
+
+class FetchTorCheckRetryTest(unittest.TestCase):
+    ## A through-Tor TLS fetch to check.torproject.org flakes transiently (unexpected eof / circuit
+    ## drop); fetch_tor_check retries and recovers, but stays fail-closed when every attempt fails.
+    def _patches(self, side_effects):
+        return (mock.patch.object(alt, "find_trusted_binary", lambda *a, **k: "/usr/bin/curl"),
+                mock.patch.object(alt.time, "sleep", lambda *_a, **_k: None),
+                mock.patch.object(alt.subprocess, "run", side_effect=side_effects))
+
+    def test_retries_then_succeeds(self):
+        effects = [_curl_result(35, stderr="TLS connect error: unexpected eof while reading"),
+                   _curl_result(0, stdout='{"IsTor": true, "IP": "1.2.3.4"}')]
+        p1, p2, p3 = self._patches(effects)
+        with p1, p2, p3 as run:
+            payload, err = alt.fetch_tor_check(timeout=1)
+        self.assertIsNone(err)
+        self.assertEqual(payload.get("IP"), "1.2.3.4")
+        self.assertEqual(run.call_count, 2)
+
+    def test_fail_closed_after_all_attempts(self):
+        effects = [_curl_result(35, stderr="eof")] * 3
+        p1, p2, p3 = self._patches(effects)
+        with p1, p2, p3 as run:
+            payload, err = alt.fetch_tor_check(timeout=1, attempts=3)
+        self.assertIsNone(payload)
+        self.assertIn("after 3 attempts", err)
+        self.assertEqual(run.call_count, 3)
 
 
 if __name__ == "__main__":
