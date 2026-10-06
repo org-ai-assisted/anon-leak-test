@@ -846,8 +846,16 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
     ## is surfaced in the ERROR detail instead of discarded.
     browser_log = tempfile.TemporaryFile(mode="w+b")
     try:
-        proc = subprocess.Popen([browser, "--headless", url],
-                                stdout=browser_log, stderr=subprocess.STDOUT)
+        ## Run on a REAL display (the caller provides the WS's live Wayland session). firefox
+        ## --headless uses an internal software-GL compositor that cannot map a framebuffer on a
+        ## GPU-less VM ("RenderCompositorSWGL failed ... no dt"), so the page never loads; rendering
+        ## through the session's compositor works. ANON_LEAK_BROWSER_HEADLESS=1 forces --headless
+        ## for a context where a display is genuinely absent.
+        argv = [browser]
+        if os.environ.get("ANON_LEAK_BROWSER_HEADLESS") == "1":
+            argv.append("--headless")
+        argv.append(url)
+        proc = subprocess.Popen(argv, stdout=browser_log, stderr=subprocess.STDOUT)
         reported = done_event.wait(timeout)
     except (subprocess.SubprocessError, OSError) as exc:
         return result("browser-webrtc", ERROR, f"browser could not run: {exc}",
