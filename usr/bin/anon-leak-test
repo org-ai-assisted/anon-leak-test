@@ -35,7 +35,6 @@
 """Tor leak tester for a Whonix-Workstation. Stdlib only, no third-party deps."""
 
 import argparse
-import http.server
 import ipaddress
 import json
 import os
@@ -44,7 +43,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
+import time
 
 ## Overridable clearnet targets for the non-HTTP probes.
 ## - ICMP: any pingable public clearnet IPv4.
@@ -720,9 +719,9 @@ def find_harness():
     """Locate the WebRTC harness page: beside this tool first (where dm-whonix-pair stages it on
     /mnt/shared, like anon-leak-inject), then the checkout share dir, then /usr/share."""
     here = os.path.dirname(os.path.realpath(__file__))
-    for path in (os.path.join(here, "anon-leak-webrtc.html"),
-                 os.path.join(here, "..", "share", "anon-leak-test", "anon-leak-webrtc.html"),
-                 "/usr/share/anon-leak-test/anon-leak-webrtc.html"):
+    for path in (os.path.join(here, "anon-leak-webrtc.js"),
+                 os.path.join(here, "..", "share", "anon-leak-test", "anon-leak-webrtc.js"),
+                 "/usr/share/anon-leak-test/anon-leak-webrtc.js"):
         if os.path.exists(path):
             return os.path.realpath(path)
     return None
@@ -764,29 +763,79 @@ def classify_browser_webrtc(data, local_ips=None):
     return verdict
 
 
-def _collector_handler(harness_bytes, result_box, done_event):
-    """HTTP handler factory: GET / serves the harness, POST /report captures the body."""
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            return
+## --- marionette: drive Tor Browser over its internal 127.0.0.1:2828 automation channel ---------
+## NOT the page proxy: marionette is firefox's own control port, so it reaches the browser even
+## though Tor Browser routes all PAGE traffic (incl. loopback) through Tor and would never load a
+## localhost HTTP collector. Minimal protocol-v3 client (length-prefixed JSON frames), no
+## third-party dependency.
+MARIONETTE_ADDR = ("127.0.0.1", 2828)
 
-        def do_GET(self):
-            ## Record that the browser actually reached the collector and fetched the harness --
-            ## distinguishes "browser never loaded the page" from "loaded but did not report".
-            result_box["served"] = True
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(harness_bytes)
 
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            result_box["body"] = self.rfile.read(length) if length > 0 else b""
-            self.send_response(204)
-            self.end_headers()
-            done_event.set()
+def _mari_recv(sock):
+    """Read one `<len>:<json>` marionette frame."""
+    buf = b""
+    while b":" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise OSError("marionette connection closed")
+        buf += chunk
+    length, _, rest = buf.partition(b":")
+    need = int(length)
+    while len(rest) < need:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise OSError("marionette connection closed")
+        rest += chunk
+    return json.loads(rest[:need].decode("utf-8"))
 
-    return Handler
+
+def _mari_cmd(sock, msgid, name, params):
+    """Send a command frame; return (error, result) from its matching response."""
+    payload = json.dumps([0, msgid, name, params]).encode("utf-8")
+    sock.sendall(str(len(payload)).encode("ascii") + b":" + payload)
+    while True:
+        msg = _mari_recv(sock)
+        if isinstance(msg, list) and len(msg) >= 4 and msg[0] == 1 and msg[1] == msgid:
+            return msg[2], msg[3]
+
+
+def marionette_run_script(script, timeout):
+    """Connect to Tor Browser's marionette port, run SCRIPT as an async script (its LAST argument
+    is the resolve callback), and return (value, error). Fail-closed: any transport/protocol error
+    returns (None, <reason>), never a fabricated clean result."""
+    deadline = time.monotonic() + timeout
+    sock = None
+    while time.monotonic() < deadline:
+        try:
+            sock = socket.create_connection(MARIONETTE_ADDR, timeout=5)
+            break
+        except OSError:
+            time.sleep(1)
+    if sock is None:
+        return None, "marionette port 127.0.0.1:2828 never opened"
+    try:
+        sock.settimeout(max(10.0, deadline - time.monotonic()))
+        _mari_recv(sock)                                       # server hello frame
+        err, _ = _mari_cmd(sock, 1, "WebDriver:NewSession", {})
+        if err:
+            return None, "NewSession: " + json.dumps(err)[:200]
+        _mari_cmd(sock, 2, "WebDriver:SetTimeouts", {"script": int(timeout * 1000)})
+        err, res = _mari_cmd(sock, 3, "WebDriver:ExecuteAsyncScript",
+                             {"script": script, "args": [], "newSandbox": True})
+        try:
+            _mari_cmd(sock, 4, "Marionette:Quit", {})
+        except OSError:
+            pass
+        if err:
+            return None, "ExecuteAsyncScript: " + json.dumps(err)[:200]
+        return (res or {}).get("value"), None
+    except (OSError, ValueError) as exc:
+        return None, f"marionette protocol error: {exc}"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def browser_timeout(explicit=None):
@@ -807,56 +856,41 @@ def browser_timeout(explicit=None):
 
 
 def probe_browser_webrtc(local_ips=None, timeout=None):
-    """Drive the Workstation browser (headless) through the harness and classify its report.
+    """Drive the Workstation Tor Browser over marionette and classify its WebRTC/exit report.
 
-    Fail-closed: a missing browser / harness, a browser that never reports, or malformed data
-    is ERROR (inconclusive), never a clean PASS. The harness + its result POST are served from a
-    localhost collector (same-origin, no CORS). Opt-in + slow: needs a browser in the WS.
+    Fail-closed: a missing browser / harness, a browser that never reports, or malformed data is
+    ERROR (inconclusive), never a clean PASS. The harness JS runs IN the browser via marionette
+    (Tor Browser's internal 127.0.0.1 automation channel), so nothing is served over the Tor-
+    proxied network. Opt-in + slow: needs Tor Browser in the WS. The caller provides a real
+    (Wayland) display; ANON_LEAK_BROWSER_HEADLESS=1 adds --headless where a display is absent.
     """
     timeout = browser_timeout(timeout)
     browser = find_browser()
     if not browser:
         return result("browser-webrtc", ERROR,
-                      "no browser found (set ANON_LEAK_BROWSER to the Tor Browser firefox)")
+                      "no browser found (set ANON_LEAK_BROWSER to the Tor Browser launcher)")
     harness = find_harness()
     if harness is None:
         return result("browser-webrtc", ERROR,
-                      "anon-leak-webrtc.html harness not found beside anon-leak-test")
+                      "anon-leak-webrtc.js harness not found beside anon-leak-test")
     try:
-        with open(harness, "rb") as handle:
-            harness_bytes = handle.read()
+        with open(harness, "r", encoding="utf-8") as handle:
+            script = handle.read()
     except OSError as exc:
         return result("browser-webrtc", ERROR, f"cannot read the harness: {exc}")
 
-    result_box: dict = {}
-    done_event = threading.Event()
-    try:
-        server = http.server.HTTPServer(
-            ("127.0.0.1", 0), _collector_handler(harness_bytes, result_box, done_event))
-    except OSError as exc:
-        return result("browser-webrtc", ERROR, f"cannot start the localhost collector: {exc}")
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-
-    url = f"http://127.0.0.1:{port}/?report=/report"
-    proc = None
-    reported = False
-    ## Capture the browser's own stdout+stderr: on a no-report timeout it is the ONLY signal of
-    ## WHY (launcher rejected --headless, could not reach the loopback collector, crashed), so it
-    ## is surfaced in the ERROR detail instead of discarded.
+    ## Capture the browser's own stdout+stderr: on a marionette failure it is the only WHY signal.
     browser_log = tempfile.TemporaryFile(mode="w+b")
+    proc = None
+    data = None
+    err = None
     try:
-        ## Run on a REAL display (the caller provides the WS's live Wayland session). firefox
-        ## --headless uses an internal software-GL compositor that cannot map a framebuffer on a
-        ## GPU-less VM ("RenderCompositorSWGL failed ... no dt"), so the page never loads; rendering
-        ## through the session's compositor works. ANON_LEAK_BROWSER_HEADLESS=1 forces --headless
-        ## for a context where a display is genuinely absent.
-        argv = [browser]
+        argv = [browser, "-marionette"]
         if os.environ.get("ANON_LEAK_BROWSER_HEADLESS") == "1":
             argv.append("--headless")
-        argv.append(url)
+        argv.append("about:blank")
         proc = subprocess.Popen(argv, stdout=browser_log, stderr=subprocess.STDOUT)
-        reported = done_event.wait(timeout)
+        data, err = marionette_run_script(script, timeout)
     except (subprocess.SubprocessError, OSError) as exc:
         return result("browser-webrtc", ERROR, f"browser could not run: {exc}",
                       {"browser": browser})
@@ -867,9 +901,8 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        server.shutdown()
 
-    if not reported:
+    if err is not None:
         tail = ""
         try:
             browser_log.seek(0)
@@ -882,14 +915,8 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
         except OSError:
             pass
         return result("browser-webrtc", ERROR,
-                      f"browser did not report within {timeout}s -- inconclusive",
-                      {"browser": browser, "url": url,
-                       "harness_served": bool(result_box.get("served")),
-                       "browser_log_tail": tail})
-    try:
-        data = json.loads((result_box.get("body") or b"").decode("utf-8", "replace"))
-    except ValueError as exc:
-        return result("browser-webrtc", ERROR, f"browser report was not valid JSON: {exc}")
+                      f"browser-webrtc could not run via marionette: {err}",
+                      {"browser": browser, "browser_log_tail": tail})
     return classify_browser_webrtc(data, local_ips=local_ips)
 
 
