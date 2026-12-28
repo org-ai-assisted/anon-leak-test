@@ -250,16 +250,27 @@ class TargetValidationTest(unittest.TestCase):
             res = self._udp_probe(**{call: OSError(errno.EPERM, "blocked")})
             self.assertEqual((res["status"], res["detail"].get("blocked")), (alt.PASS, True), call)
 
+    def test_udp_socket_setup_failure_is_no_pass(self):
+        res = self._udp_probe(setsockopt=OSError(errno.ENOPROTOOPT, "Protocol not available"))
+        self.assertEqual(res["status"], alt.ERROR)
+
     def test_udp_icmp_error_is_judged_by_its_sender(self):
-        for sender, status in (("10.152.152.10", alt.PASS), ("9.9.9.9", alt.FAIL), (None, alt.ERROR)):
-            ## sock_extended_err: errno 113, origin ICMP, type 3, code 13; then sockaddr_in.
-            data = b"" if sender is None else (
-                struct.pack("=IBBBBII", errno.EHOSTUNREACH, 2, 3, 13, 0, 0, 0)
-                + struct.pack("=HH", socket.AF_INET, 0) + socket.inet_aton(sender) + bytes(8))
-            res = self._udp_probe(recv=OSError(errno.EHOSTUNREACH, "No route to host"),
-                                  recvmsg=[(b"", [(socket.IPPROTO_IP, 11, data)], 0, None)])
-            self.assertEqual(res["status"], status, sender)
-            self.assertNotIn("blocked", res["detail"])
+        route = '[{"dst":"1.1.1.1","gateway":"10.152.152.10","dev":"eth0","prefsrc":"10.152.152.11"}]'
+        for sender, ip_output, status in (
+                ("10.152.152.10", route, alt.PASS), ("10.152.152.11", route, alt.PASS),
+                ("192.168.1.1", route, alt.FAIL), ("100.64.0.1", route, alt.FAIL),
+                ("1.1.1.1", route, alt.FAIL), (None, route, alt.ERROR),
+                ("192.168.1.1", "", alt.ERROR), ("1.1.1.1", "", alt.FAIL)):
+            for code, number in ((3, errno.ECONNREFUSED), (13, errno.EHOSTUNREACH)):
+                ## sock_extended_err: errno, origin ICMP, type 3, code; then sockaddr_in.
+                data = b"" if sender is None else (
+                    struct.pack("=IBBBBII", number, 2, 3, code, 0, 0, 0)
+                    + struct.pack("=HH", socket.AF_INET, 0) + socket.inet_aton(sender) + bytes(8))
+                with mock.patch.object(alt.subprocess, "run", return_value=mock.Mock(stdout=ip_output)):
+                    res = self._udp_probe(recv=OSError(number, "rejected"),
+                                          recvmsg=[(b"", [(socket.IPPROTO_IP, 11, data)], 0, None)])
+                self.assertEqual(res["status"], status, (sender, code, ip_output))
+                self.assertEqual(res["detail"].get("blocked", False), sender == "10.152.152.11")
 
     def test_udp_rejects_non_public_target(self):
         for target in ("127.0.0.1", "10.0.0.1", "255.255.255.255", "not-an-ip"):
