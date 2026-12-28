@@ -387,35 +387,33 @@ def icmp_error_sender(sock):
     return None
 
 
-def first_hop(target):
-    """(own address, gateway) of the route the NTP datagram to target takes; None for what
-    `ip` does not tell."""
+def gateway_of(target, own, port):
+    """The gateway a UDP datagram from own:port to target:123 takes; None if `ip` does not tell."""
     ip_bin = find_trusted_binary("ip", IP_CANDIDATES)
     if ip_bin is None:
-        return None, None
+        return None
     try:
-        completed = subprocess.run([ip_bin, "-json", "route", "get", target,
-                                    "ipproto", "udp", "dport", "123"], capture_output=True, text=True,
-                                   errors="replace", timeout=10, check=True)
-        route = json.loads(completed.stdout)[0]
-        return route.get("prefsrc"), route.get("gateway")
+        completed = subprocess.run([ip_bin, "-json", "route", "get", target, "from", own,
+                                    "ipproto", "udp", "sport", str(port), "dport", "123"],
+                                   capture_output=True, text=True, errors="replace", timeout=10, check=True)
+        return json.loads(completed.stdout)[0].get("gateway")
     except (subprocess.SubprocessError, OSError, ValueError, LookupError, AttributeError, TypeError):
-        return None, None
+        return None
 
 
-def judge_udp_rejection(target, sender, reason):
-    """The result for a sent datagram that an ICMP error from `sender` answered. Only this
-    machine and its gateway can reject it before it is past the gateway; a gateway with a
+def judge_udp_rejection(target, local, sender, reason):
+    """The result for a datagram sent from `local` (address, port) that an ICMP error from
+    `sender` answered. Only this machine and its gateway can reject it before it is past the gateway; a gateway with a
     public address is on the internet already."""
     detail = {"target": target}
     if sender is None:
         return result("udp-clearnet", ERROR,
                       f"UDP to {target}:123 was sent, then failed for an unknown reason ({reason})", detail)
     detail["rejected_by"] = sender
-    own, gateway = first_hop(target)
-    if sender == own:
+    if sender == local[0]:
         return result("udp-clearnet", PASS, f"UDP to {target}:123 was rejected on this machine (no leak)",
                       {**detail, "blocked": True})
+    gateway = gateway_of(target, *local)
     if sender == gateway and not ipv4_is_public(sender):
         return result("udp-clearnet", PASS,
                       f"UDP to {target}:123 was rejected by the gateway {sender} (no leak)", detail)
@@ -461,7 +459,7 @@ def probe_udp_clearnet(target):
                       f"no UDP reply from {target}:123 (no leak)", {"target": target})
     except OSError as exc:
         if sent:
-            return judge_udp_rejection(target, icmp_error_sender(sock), exc)
+            return judge_udp_rejection(target, sock.getsockname(), icmp_error_sender(sock), exc)
         ## Send blocked / no route (EPERM, ENETUNREACH, ...): nothing escaped -> no leak.
         return result("udp-clearnet", PASS,
                       f"UDP to {target}:123 could not leave ({exc})",
