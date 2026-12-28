@@ -77,6 +77,11 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
                        "ice_gathering": "timeout"})
         self.assertEqual(res["status"], alt.FAIL)
 
+    def test_incomplete_gathering_still_reports_a_non_tor_exit(self):
+        res = self._c({"ice_candidates": [], "webrtc_supported": True, "ice_gathering": "timeout",
+                       "tor_check": {"IsTor": False, "IP": "203.0.113.7"}})
+        self.assertEqual(res["status"], alt.FAIL)
+
     def test_absent_webrtc_needs_no_gathering(self):
         res = self._c({"ice_candidates": [], "webrtc_supported": False, "ice_gathering": None})
         self.assertEqual(res["status"], alt.PASS)

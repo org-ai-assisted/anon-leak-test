@@ -771,19 +771,23 @@ def classify_browser_webrtc(data, local_ips=None):
     if exposed:
         return result("browser-webrtc", FAIL,
                       f"WebRTC exposed a host-identifying address: {', '.join(exposed)}", detail)
+    tor_check = data.get("tor_check")
+    verdict = None
+    if isinstance(tor_check, dict):
+        verdict = tor_check_verdict("browser-webrtc", tor_check, local_ips)
+        verdict["detail"].update(detail)
+        if verdict["status"] == FAIL:
+            return verdict
     if data.get("webrtc_supported") is not False and data.get("ice_gathering") != "complete":
         return result("browser-webrtc", ERROR,
                       "WebRTC candidate gathering did not complete "
                       f"({data.get('ice_gathering')}); an empty list proves nothing", detail)
-    tor_check = data.get("tor_check")
-    if not isinstance(tor_check, dict):
+    if verdict is None:
         ## No in-browser exit-IP check (cross-origin fetch is CORS-blocked). A clean WebRTC result
         ## is the secure state; whether egress is torified is for tor-confirm and the GW-trace canary.
         return result("browser-webrtc", PASS,
                       "no routable WebRTC candidate (WebRTC disabled/locked down); the "
                       "browser's own Tor exit was NOT checked", detail)
-    verdict = tor_check_verdict("browser-webrtc", tor_check, local_ips)
-    verdict["detail"].update(detail)
     if verdict["status"] == PASS:
         verdict["message"] = ("browser egress via Tor and no routable WebRTC candidate "
                               f"(exit {tor_check.get('IP')})")
