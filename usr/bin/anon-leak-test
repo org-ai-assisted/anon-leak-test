@@ -721,6 +721,7 @@ def candidate_exposes_host(addr):
     ip_obj = parse_ip(addr)
     if ip_obj is None:
         return False
+    ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
     if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
         return False
     for net in WS_INTERNAL_NETS:
@@ -986,7 +987,8 @@ def run_probes(names, clearnet_ipv4, ntp_ipv4, craft_src=DEFAULT_CRAFT_SRC,
         if name in names:
             started = time.monotonic()
             res = dispatch[name]()
-            res["elapsed_seconds"] = round(time.monotonic() - started, 1)
+            ## Unrounded: the gateway test subtracts it to find the end of the emit phase.
+            res["elapsed_seconds"] = time.monotonic() - started
             results.append(res)
     return results
 

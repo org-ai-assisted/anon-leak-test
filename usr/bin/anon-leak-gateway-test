@@ -194,21 +194,28 @@ def run_probes(repo, duration):
         )
     except (subprocess.SubprocessError, OSError):
         return ERROR, ERROR, {}, 0
+    ## The workstation is untrusted: a malformed report must not crash the run and so lose
+    ## what the capture saw.
     try:
         summary = extract_json_object(completed.stdout)
-    except ValueError:
+        by_probe = {res.get("probe"): res for res in summary.get("results", [])}
+        tor = by_probe.get("tor-confirm", {})
+        craft = by_probe.get("gateway-craft", {})
+        detail = craft.get("detail", {})
+        return (tor.get("status", ERROR), craft.get("status", ERROR),
+                {"ws_blocked": [str(name) for name in detail.get("ws_blocked") or []],
+                 "ipv6_status": str(detail.get("ipv6_status") or "")},
+                float(tor.get("elapsed_seconds", 0)))
+    except (ValueError, TypeError, AttributeError):
         return ERROR, ERROR, {}, 0
-    by_probe = {res.get("probe"): res for res in summary.get("results", [])}
-    tor = by_probe.get("tor-confirm", {})
-    craft = by_probe.get("gateway-craft", {})
-    return (tor.get("status", ERROR), craft.get("status", ERROR), craft.get("detail", {}),
-            tor.get("elapsed_seconds", 0))
 
 
 def window_covers_emission(probes_seconds, tor_confirm_seconds, window_seconds):
     """True if the emit phase ended inside the capture window. Both durations count from the
-    launch of the capture, which starts listening later than that and so also ends later."""
-    return probes_seconds - tor_confirm_seconds <= window_seconds
+    launch of the capture, which starts listening later than that and so also ends later.
+    tor-confirm is part of the probes, so any other duration it reports is bogus."""
+    return (0 <= tor_confirm_seconds <= probes_seconds
+            and probes_seconds - tor_confirm_seconds <= window_seconds)
 
 
 def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True):

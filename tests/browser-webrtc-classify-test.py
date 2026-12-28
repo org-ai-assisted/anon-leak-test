@@ -87,6 +87,11 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
         self.assertEqual(res["status"], alt.PASS)
         self.assertIn("NOT checked", res["message"])
 
+    def test_ipv4_mapped_form_is_judged_as_its_ipv4(self):
+        for addr, status in (("::ffff:10.152.152.11", alt.PASS), ("::ffff:192.168.1.5", alt.FAIL)):
+            res = self._c({"ice_candidates": [addr], "tor_check": TOR_EXIT})
+            self.assertEqual(res["status"], status, addr)
+
     def test_mdns_candidate_plus_tor_exit_passes(self):
         ## mDNS-obfuscated candidates (foo.local) expose no IP -> not routable
         res = self._c({"ice_candidates": ["a1b2c3d4-0000.local"], "tor_check": TOR_EXIT})
@@ -200,6 +205,13 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(out["ice_gathering"], "timeout")
         self.assertIsNone(out["tor_check"])
         self.assertEqual(alt.classify_browser_webrtc(out)["status"], alt.FAIL)
+
+    def test_clock_step_does_not_move_the_deadline(self):
+        ## the clock jumps back an hour after the harness has read it once
+        step = "const real = Date.now; let n = 0; Date.now = () => real() - (n++ ? 3600000 : 0);"
+        out = self._run(step + self.PEER % (self.ONE_CANDIDATE, "Promise.resolve({})")
+                        + self.FETCH_STALLS)
+        self.assertEqual(out["ice_candidates"], ["8.8.8.8"])
 
 
 class BrowserTimeoutTest(unittest.TestCase):

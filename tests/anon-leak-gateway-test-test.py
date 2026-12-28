@@ -175,6 +175,19 @@ class RunProbesReturnTest(unittest.TestCase):
         self.assertEqual(out, (gw.ERROR, gw.ERROR, {}, 0))
         liveness, craft, detail, seconds = out  # must not raise
 
+    def test_malformed_report_is_inconclusive_not_a_crash(self):
+        for results in ('[{"probe": "tor-confirm", "elapsed_seconds": null}]',
+                        '[{"probe": "gateway-craft", "detail": 1}]', '[1]', '1'):
+            gw.subprocess.run = lambda *a, _r=results, **k: _FakeCompleted('{"results": %s}' % _r)
+            self.assertEqual(gw.run_probes("/repo", 15), (gw.ERROR, gw.ERROR, {}, 0), results)
+
+    def test_odd_detail_types_become_text(self):
+        gw.subprocess.run = lambda *a, **k: _FakeCompleted(
+            '{"results": [{"probe": "gateway-craft", "status": "WARN",'
+            ' "detail": {"ipv6_status": 1, "ws_blocked": [2]}}]}')
+        _tor, craft, detail, _seconds = gw.run_probes("/repo", 15)
+        self.assertEqual(gw.gateway_result({"1.1.1.1": 2}, gw.PASS, craft, detail)["status"], gw.FAIL)
+
 
 class ResolveTargetsTest(unittest.TestCase):
     def test_default_includes_craft_src(self):
@@ -256,6 +269,8 @@ class CaptureWindowTest(unittest.TestCase):
         ## a slow tor-confirm runs after the emit phase and does not count against it
         self.assertTrue(gw.window_covers_emission(200, 150, 98))
         self.assertFalse(gw.window_covers_emission(110, 5, 98))
+        for bogus in (float("inf"), float("nan"), 300, -1):
+            self.assertFalse(gw.window_covers_emission(110, bogus, 98), bogus)
 
     def test_uncovered_emission_is_inconclusive(self):
         res = gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN, {}, window_covered=False)

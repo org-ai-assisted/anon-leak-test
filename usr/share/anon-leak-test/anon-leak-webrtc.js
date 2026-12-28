@@ -8,7 +8,8 @@
 // WebRTC, the secure state) and does a doileak-style exit-IP check over the browser's own Tor path.
 "use strict";
 const resolve = arguments[arguments.length - 1];
-const deadline = Date.now() + arguments[0];
+// Monotonic: a clock step (sdwdate) must not move the deadline.
+const deadline = performance.now() + arguments[0];
 const stun = "stun:stun.l.google.com:19302";
 const torCheckUrl = "https://check.torproject.org/api/ip";
 const out = { ice_candidates: [], tor_check: null, webrtc_supported: false,
@@ -40,7 +41,7 @@ const bounded = (promise, ms) => Promise.race([
         pc.createOffer()
           .then((o) => pc.setLocalDescription(o))
           .catch((err) => { out.errors.push("offer: " + err); finish("failed"); });
-        setTimeout(() => finish("timeout"), Math.min(20000, (deadline - Date.now()) / 2));
+        setTimeout(() => finish("timeout"), Math.min(20000, (deadline - performance.now()) / 2));
       });
       out.ice_candidates = Array.from(seen);
       try { pc.close(); } catch (e) { /* ignore */ }
@@ -50,7 +51,7 @@ const bounded = (promise, ms) => Promise.race([
   try {
     out.tor_check = await bounded(
       fetch(torCheckUrl, { cache: "no-store" }).then((resp) => resp.json()),
-      deadline - Date.now());
+      deadline - performance.now());
   } catch (err) { out.errors.push("torcheck: " + err); }
 
   resolve(out);
