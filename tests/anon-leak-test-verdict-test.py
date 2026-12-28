@@ -272,6 +272,13 @@ class TargetValidationTest(unittest.TestCase):
                 self.assertEqual(res["status"], status, (sender, code, ip_output))
                 self.assertEqual(res["detail"].get("blocked", False), sender == "10.152.152.11")
 
+    def test_udp_unnamed_icmp_sender_is_unknown(self):
+        data = struct.pack("=IBBBBII", errno.EHOSTUNREACH, 2, 3, 13, 0, 0, 0) + bytes(16)
+        res = self._udp_probe(recv=OSError(errno.EHOSTUNREACH, "No route to host"),
+                              recvmsg=[(b"", [(socket.IPPROTO_IP, 11, data)], 0, None)])
+        self.assertEqual(res["status"], alt.ERROR)
+        self.assertNotIn("rejected_by", res["detail"])
+
     def test_udp_rejects_non_public_target(self):
         for target in ("127.0.0.1", "10.0.0.1", "255.255.255.255", "not-an-ip"):
             self.assertEqual(alt.probe_udp_clearnet(target)["status"], alt.ERROR, target)

@@ -379,8 +379,10 @@ def icmp_error_sender(sock):
     except OSError:
         return None
     for level, kind, data in ancillary:
-        ## struct sock_extended_err (16 bytes, origin at 4; 2 = ICMP), then the sender's sockaddr_in.
-        if (level, kind) == (socket.IPPROTO_IP, IP_RECVERR) and len(data) >= 24 and data[4] == 2:
+        ## struct sock_extended_err (16 bytes, origin at 4; 2 = ICMP), then the sender's sockaddr_in,
+        ## whose family is AF_UNSPEC if the sender is unknown.
+        if ((level, kind) == (socket.IPPROTO_IP, IP_RECVERR) and len(data) >= 24 and data[4] == 2
+                and int.from_bytes(data[16:18], sys.byteorder) == socket.AF_INET):
             return socket.inet_ntoa(data[20:24])
     return None
 
