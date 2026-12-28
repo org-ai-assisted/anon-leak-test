@@ -373,6 +373,15 @@ class GatewayCraftDelegatorTest(unittest.TestCase):
         self.assertEqual(res["status"], alt.ERROR)
         self.assertEqual(res["detail"]["sent"], [])
 
+    def test_bad_ipv6_settings_are_errors(self):
+        self._force_root()
+        for target6, src6 in (("fe80::1", "2001:db8::9"), ("2606:4700:4700::1111%eth0", "2001:db8::9"),
+                              ("2606:4700:4700::1111", "::"), ("2606:4700:4700::1111", "2001:db8::9%eth0")):
+            res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99", target6, src6)
+            self.assertEqual(res["status"], alt.ERROR, (target6, src6))
+        self.assertEqual(alt.probe_gateway_craft("1.1.1.1%eth0", "198.51.100.99")["status"], alt.ERROR)
+        self.assertEqual(self.calls, [])
+
     def test_partial_emission_is_error(self):
         ## an unsent vector has no capture hit either, which must not read as "dropped"
         self._force_root()

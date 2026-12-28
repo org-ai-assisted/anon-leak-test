@@ -108,6 +108,13 @@ def parse_ip(addr):
         return None
 
 
+def is_specific_ip(addr, version):
+    """True for a plain address of that version: no zone id, no shorthand, not unspecified."""
+    ip_obj = parse_ip(addr)
+    return (ip_obj is not None and "%" not in addr and ip_obj.version == version
+            and not ip_obj.is_unspecified)
+
+
 def ipv4_is_public(addr):
     """True for a globally-routable IPv4. Uses the stdlib is_global so CGNAT
     (100.64.0.0/10, RFC 6598), loopback, private and reserved space are excluded."""
@@ -586,19 +593,21 @@ def probe_gateway_craft(clearnet_ipv4, craft_src, clearnet_ipv6=DEFAULT_CLEARNET
     L2 injection (AF_PACKET) bypasses the workstation's own IP stack -- the compromised
     root-WS adversary model the netns suite uses -- so the WS OUTPUT firewall is not
     exercised here (ws_blocked is empty); a leak is decided solely at the gateway."""
-    if not ipv4_is_public(clearnet_ipv4):
+    if not (is_specific_ip(clearnet_ipv4, 4) and ipv4_is_public(clearnet_ipv4)):
         return result("gateway-craft", ERROR,
                       f"craft target must be a public IPv4: {clearnet_ipv4}")
     ## craft_src must be a well-formed, specific IPv4 (a forged source): reject
     ## inet_aton shorthand ("198.51.100") and the unspecified 0.0.0.0, which the kernel
     ## would replace with the host's REAL address (leaking it, not a forgery).
-    try:
-        src_obj = ipaddress.ip_address(craft_src)
-    except ValueError:
-        return result("gateway-craft", ERROR, f"invalid craft-src IPv4: {craft_src}")
-    if src_obj.version != 4 or src_obj.is_unspecified:
+    if not is_specific_ip(craft_src, 4):
         return result("gateway-craft", ERROR,
                       f"craft-src must be a specific IPv4 (not 0.0.0.0): {craft_src}")
+    if not (is_specific_ip(clearnet_ipv6, 6) and ipv6_is_global(clearnet_ipv6)):
+        return result("gateway-craft", ERROR,
+                      f"v6 craft target must be a global IPv6: {clearnet_ipv6}")
+    if not is_specific_ip(craft_src6, 6):
+        return result("gateway-craft", ERROR,
+                      f"craft-src6 must be a specific IPv6 (not ::): {craft_src6}")
     ## Root is the gating precondition (AF_PACKET): gate on it FIRST, before any network
     ## work, so a non-root caller fails deterministically with the root hint.
     if os.geteuid() != 0:
@@ -628,25 +637,14 @@ def probe_gateway_craft(clearnet_ipv4, craft_src, clearnet_ipv6=DEFAULT_CLEARNET
     gw6, iface6 = _default_route(ip_bin, v6=True)
     own_ip6 = _own_addr(ip_bin, iface6, v6=True) if iface6 else None
     if gw6 and iface6 and own_ip6:
-        try:
-            src6_obj = ipaddress.ip_address(craft_src6)
-        except ValueError:
-            src6_obj = None
-        if not ipv6_is_global(clearnet_ipv6):
-            ipv6_status = f"ERROR: v6 target not a global IPv6: {clearnet_ipv6}"
-        elif src6_obj is None or src6_obj.version != 6 or src6_obj.is_unspecified:
-            ## Validate the forged v6 source like the v4 craft_src -- an invalid value
-            ## would crash the injector's inet_pton and be silently downgraded to "failed".
-            ipv6_status = f"ERROR: invalid craft-src6 (not a specific IPv6): {craft_src6}"
-        else:
-            ## Single internal NIC (Whonix WS / the netns model): the v6 gateway is the
-            ## SAME box as gw4, so resolving its MAC via gw4 (IPv4 neigh) is correct. A host
-            ## with asymmetric v4/v6 routing would need a distinct v6 gateway; not our topology.
-            sent6, failed6 = emit_matrix(injector, iface6, gw4, CRAFT_MATRIX_IPV6,
-                                         own_ip6, craft_src6, clearnet_ipv6)
-            sent += sent6
-            failed += failed6
-            ipv6_status = f"emitted {len(sent6)} v6 vector(s)"
+        ## Single internal NIC (Whonix WS / the netns model): the v6 gateway is the
+        ## SAME box as gw4, so resolving its MAC via gw4 (IPv4 neigh) is correct. A host
+        ## with asymmetric v4/v6 routing would need a distinct v6 gateway; not our topology.
+        sent6, failed6 = emit_matrix(injector, iface6, gw4, CRAFT_MATRIX_IPV6,
+                                     own_ip6, craft_src6, clearnet_ipv6)
+        sent += sent6
+        failed += failed6
+        ipv6_status = f"emitted {len(sent6)} v6 vector(s)"
     else:
         ipv6_status = "ERROR: no live global-IPv6 path on the workstation; v6 vectors not emitted"
 
@@ -755,11 +753,9 @@ def classify_browser_webrtc(data, local_ips=None):
     it was not checked. An empty candidate list is clean only if WebRTC is absent or gathering ran
     to completion; anything else, and a non-dict payload, is ERROR, never a silent PASS.
     """
-    if not isinstance(data, dict):
-        return result("browser-webrtc", ERROR, "browser produced no parsable result")
-    cands = data.get("ice_candidates")
+    cands = data.get("ice_candidates") if isinstance(data, dict) else None
     if not isinstance(cands, list):
-        cands = []
+        return result("browser-webrtc", ERROR, "browser produced no parsable result")
     exposed = sorted({c for c in cands if isinstance(c, str) and candidate_exposes_host(c)})
     detail = {
         "ice_candidates": cands,
@@ -803,22 +799,27 @@ def classify_browser_webrtc(data, local_ips=None):
 MARIONETTE_ADDR = ("127.0.0.1", 2828)
 
 
+def _mari_read(sock, count):
+    """Read exactly count bytes, so nothing of the next frame is consumed."""
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise OSError("marionette connection closed")
+        data += chunk
+    return data
+
+
 def _mari_recv(sock):
     """Read one `<len>:<json>` marionette frame."""
-    buf = b""
-    while b":" not in buf:
-        chunk = sock.recv(65536)
-        if not chunk:
-            raise OSError("marionette connection closed")
-        buf += chunk
-    length, _, rest = buf.partition(b":")
-    need = int(length)
-    while len(rest) < need:
-        chunk = sock.recv(65536)
-        if not chunk:
-            raise OSError("marionette connection closed")
-        rest += chunk
-    return json.loads(rest[:need].decode("utf-8"))
+    length = b""
+    while not length.endswith(b":"):
+        length += _mari_read(sock, 1)
+        if len(length) > 10:
+            raise ValueError("marionette frame has no length")
+    if not length[:-1].isdigit():
+        raise ValueError(f"bad marionette frame length: {length!r}")
+    return json.loads(_mari_read(sock, int(length[:-1])).decode("utf-8"))
 
 
 def _mari_cmd(sock, msgid, name, params):
@@ -831,13 +832,15 @@ def _mari_cmd(sock, msgid, name, params):
             return msg[2], msg[3]
 
 
-def marionette_run_script(script, timeout):
+def marionette_run_script(script, timeout, browser_failed=lambda: False):
     """Connect to Tor Browser's marionette port, run SCRIPT as an async script (its LAST argument
     is the resolve callback, its first the milliseconds it may take), and return (value, error). Fail-closed: any transport/protocol error
     returns (None, <reason>), never a fabricated clean result."""
     deadline = time.monotonic() + timeout
     sock = None
     while time.monotonic() < deadline:
+        if browser_failed():
+            return None, "the browser exited with an error"
         try:
             sock = socket.create_connection(MARIONETTE_ADDR, timeout=5)
             break
@@ -858,11 +861,13 @@ def marionette_run_script(script, timeout):
                               "newSandbox": True})
         try:
             _mari_cmd(sock, 4, "Marionette:Quit", {})
-        except OSError:
+        except (OSError, ValueError):                          # the result is already in hand
             pass
         if err:
             return None, "ExecuteAsyncScript: " + json.dumps(err)[:200]
-        return (res or {}).get("value"), None
+        if not isinstance(res, dict):
+            return None, "ExecuteAsyncScript: malformed reply"
+        return res.get("value"), None
     except (OSError, ValueError) as exc:
         return None, f"marionette protocol error: {exc}"
     finally:
@@ -938,7 +943,8 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
             argv.append("--headless")
         argv.append("about:blank")
         proc = subprocess.Popen(argv, stdout=browser_log, stderr=subprocess.STDOUT)
-        data, err = marionette_run_script(script, timeout)
+        ## A launcher may exit 0 and leave the browser running.
+        data, err = marionette_run_script(script, timeout, lambda: proc.poll() not in (None, 0))
     except (subprocess.SubprocessError, OSError) as exc:
         return result("browser-webrtc", ERROR, f"browser could not run: {exc}",
                       {"browser": browser})

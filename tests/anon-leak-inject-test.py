@@ -16,10 +16,12 @@
 import importlib.machinery
 import importlib.util
 import os
+import socket
 import struct
 import types
 import unittest
 from typing import Any
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INJ_PATH = os.path.join(HERE, "..", "usr", "bin", "anon-leak-inject")
@@ -191,6 +193,38 @@ class Exthdr6Test(unittest.TestCase):
     def test_unknown_kind_rejected(self):
         with self.assertRaises(ValueError):
             inj.exthdr6(SRC6, DST6, 123, "bogus")
+
+
+    def test_segment_routing_header_carries_its_segment(self):
+        ## RFC 8754: Last Entry 0 needs Segment List[0], so Hdr Ext Len is 2 (24 bytes in all)
+        pkt = inj.exthdr6(SRC6, DST6, 443, "routing4", l4="tcp")
+        header = pkt[40:64]
+        self.assertEqual(header[:5], bytes((6, 2, 4, 0, 0)))
+        self.assertEqual(header[8:], socket.inet_pton(socket.AF_INET6, DST6))
+        self.assertEqual(struct.unpack("!H", pkt[66:68])[0], 443)
+
+
+class FragmentIdTest(unittest.TestCase):
+    def test_id_ranges_do_not_overlap_at_the_largest_count(self):
+        for ids in ((inj.FRAG4_SET_ID, inj.FRAG4_OVERLAP_ID),
+                    (inj.FRAG6_MULTI_ID, inj.FRAG6_OVERLAP_ID, inj.FRAG6_TINYFIRST_ID)):
+            for low, high in zip(ids, ids[1:]):
+                self.assertGreater(high - low, 10000)
+        self.assertLess(inj.FRAG4_OVERLAP_ID + 10000, 0x10000)
+
+
+class GatewayMacTest(unittest.TestCase):
+    def test_lookup_is_bound_to_the_interface(self):
+        done = mock.Mock(stdout="10.0.0.1 lladdr aa:bb:cc:dd:ee:ff REACHABLE")
+        with mock.patch.object(inj.subprocess, "run", return_value=done) as run, \
+             mock.patch.object(inj, "_trusted", lambda name, _candidates: name):
+            self.assertEqual(inj.resolve_gw_mac("10.0.0.1", "eth0"), bytes.fromhex("aabbccddeeff"))
+        self.assertEqual(run.call_args.args[0], ["ip", "neigh", "show", "to", "10.0.0.1", "dev", "eth0"])
+
+    def test_gateway_must_be_one_address(self):
+        self.assertEqual(inj.ipv4_address("10.0.0.1"), "10.0.0.1")
+        with self.assertRaises(ValueError):
+            inj.ipv4_address("0.0.0.0/0")
 
 
 class BuildL3Test(unittest.TestCase):

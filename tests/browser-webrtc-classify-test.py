@@ -127,10 +127,49 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
         self.assertEqual(self._c("nope")["status"], alt.ERROR)
 
     def test_garbage_candidates_type_is_inconclusive_not_crash(self):
-        ## a non-list ice_candidates must not crash; with no usable tor_check -> ERROR
-        res = self._c({"ice_candidates": "oops", "tor_check": TOR_EXIT})
-        ## no routable candidate derivable -> falls through to the (passing) Tor-exit verdict
-        self.assertEqual(res["status"], alt.PASS)
+        for cands in ("oops", None, {}):
+            res = self._c({"ice_candidates": cands, "tor_check": TOR_EXIT})
+            self.assertEqual(res["status"], alt.ERROR)
+
+
+class MarionetteProtocolTest(unittest.TestCase):
+    ## Feeds canned server bytes through a real socket pair.
+    @staticmethod
+    def _frame(obj):
+        text = json.dumps(obj)
+        return f"{len(text)}:{text}".encode()
+
+    def _run(self, *frames):
+        client, server = socket.socketpair()
+        self.addCleanup(server.close)
+        server.sendall(b"".join(frames))
+        server.shutdown(socket.SHUT_WR)
+        with mock.patch.object(alt.socket, "create_connection", lambda *a, **k: client):
+            return alt.marionette_run_script("x", 20)
+
+    def _replies(self, script_result):
+        return [self._frame(obj) for obj in
+                ({"hello": 1}, [1, 1, None, {}], [1, 2, None, {}], [1, 3, None, script_result])]
+
+    def test_coalesced_frames_and_unrelated_ones(self):
+        frames = self._replies({"value": {"a": 1}})
+        frames.insert(1, self._frame([1, 0, None, {}]))
+        self.assertEqual(self._run(*frames, self._frame([1, 4, None, {}])), ({"a": 1}, None))
+
+    def test_garbage_after_the_result_keeps_the_result(self):
+        self.assertEqual(self._run(*self._replies({"value": {"a": 1}}), b"5:{bad!"),
+                         ({"a": 1}, None))
+
+    def test_malformed_replies_are_errors(self):
+        for frames in (self._replies("text"), [b"-1:{}"], [b"99999999999999"]):
+            value, err = self._run(*frames)
+            self.assertIsNone(value)
+            self.assertTrue(err)
+
+    def test_failed_browser_is_not_waited_for(self):
+        value, err = alt.marionette_run_script("x", 60, lambda: True)
+        self.assertIsNone(value)
+        self.assertIn("exited", err)
 
 
 class FindBrowserTest(unittest.TestCase):

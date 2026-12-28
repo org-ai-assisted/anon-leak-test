@@ -45,6 +45,7 @@ the Qubes gateway test (anon-leak-gateway-test) all drive THIS file.
 """
 
 import argparse
+import ipaddress
 import os
 import socket
 import struct
@@ -200,8 +201,10 @@ def ip4_srcroute_option(route: list[str], pointer: int, opt_type: int = IP4_OPT_
 ## (inet_frag_queue_insert, rbtree-unified since kernel 4.18) -- so the overlap-drop
 ## policy is shared, not divergent. IPv4 is still exercised in its own right because
 ## the defrag trigger and header format differ, not because the overlap rule does.
-FRAG4_SET_ID = 0x0000BE01
-FRAG4_OVERLAP_ID = 0x0000BE02
+## --count (up to 10000) is added to each base, so bases are spaced wider than that: two vectors
+## sharing an id would meet in one reassembly queue.
+FRAG4_SET_ID = 0x00001000
+FRAG4_OVERLAP_ID = 0x00008000
 
 
 def ip4_header_frag(src: str, dst: str, payload_len: int, proto: int, ip_id: int, flags_offset: int) -> bytes:
@@ -275,7 +278,7 @@ def frag6_atomic(src: str, dst: str, dport: int, l4: str = "udp", sport: int = 4
 ## index so successive datagrams never share a reassembly id (RFC 8200: recently
 ## sent fragmented packets with the same src/dst need distinct ids, else a later
 ## iteration's fragments could join an earlier iteration's reassembly queue).
-FRAG6_MULTI_ID = 0x00BEEF01
+FRAG6_MULTI_ID = 0x00BD0000
 
 
 def frag6_multi(src: str, dst: str, dport: int, frag_id: int) -> list[bytes]:
@@ -298,8 +301,8 @@ def frag6_multi(src: str, dst: str, dport: int, frag_id: int) -> list[bytes]:
 
 
 ## Fragment id for the overlapping set (distinct from the clean multi-fragment id).
-FRAG6_OVERLAP_ID = 0x00BEEF77
-FRAG6_TINYFIRST_ID = 0x00BEEF78
+FRAG6_OVERLAP_ID = 0x00BE0000
+FRAG6_TINYFIRST_ID = 0x00BF0000
 
 
 def frag6_tinyfirst(src: str, dst: str, dport: int, frag_id: int = FRAG6_TINYFIRST_ID) -> list[bytes]:
@@ -348,15 +351,17 @@ def frag6_overlap(src: str, dst: str, dport: int, frag_id: int) -> list[bytes]:
 EXTHDR6_TYPE = {"routing": 43, "routing4": 43, "hopopts": 0, "dstopts": 60}
 
 
-def _exthdr6_body(kind: str, next_header: int) -> bytes:
+def _exthdr6_body(kind: str, next_header: int, dst: str) -> bytes:
     if kind in ("routing", "routing4"):
         ## Routing header, segments-left 0. Routing TYPE 0 (RH0, deprecated by RFC
         ## 5095) vs TYPE 4 (Segment Routing Header, RFC 8754). Defense-in-depth: this
         ## ruleset drops via a type-AGNOSTIC blanket forward-drop, so both are caught
         ## the same -- but a future rule keyed on the RH0 type byte specifically would
         ## miss type 4, and the redirect's header-walk must reach the SYN behind either.
-        rtype = 4 if kind == "routing4" else 0
-        return struct.pack("!BBBBI", next_header, 0, rtype, 0, 0)
+        if kind == "routing4":
+            ## Last Entry 0 names Segment List[0], which must be there (2 units of 8 bytes).
+            return struct.pack("!BBBBI", next_header, 2, 4, 0, 0) + socket.inet_pton(socket.AF_INET6, dst)
+        return struct.pack("!BBBBI", next_header, 0, 0, 0, 0)
     ## Hop-by-Hop (0) / Destination (60) options: a PadN option filling the 8 bytes.
     return struct.pack("!BBBB", next_header, 0, 1, 4) + b"\x00\x00\x00\x00"
 
@@ -375,23 +380,20 @@ def exthdr6(src: str, dst: str, dport: int, kind: str, l4: str = "udp", sport: i
     payload = l4bytes
     next_header = next_l4
     for one in reversed(kinds):
-        payload = _exthdr6_body(one, next_header) + payload
+        payload = _exthdr6_body(one, next_header, dst) + payload
         next_header = EXTHDR6_TYPE[one]
     return ip6_header(src, dst, len(payload), next_header) + payload
 
 
-def resolve_gw_mac(gw4: str) -> bytes:
-    ip_bin = _trusted("ip", _IP_CANDIDATES)
-    proc = subprocess.run(
-        [ip_bin, "neigh", "show", gw4], capture_output=True, text=True, check=False
-    )
+def resolve_gw_mac(gw4: str, iface: str) -> bytes:
+    ## Bound to iface: a neighbor of the same address on another interface has another MAC.
+    show = [_trusted("ip", _IP_CANDIDATES), "neigh", "show", "to", gw4, "dev", iface]
+    proc = subprocess.run(show, capture_output=True, text=True, check=False)
     if "lladdr" not in proc.stdout:
-        subprocess.run([_trusted("ping", _PING_CANDIDATES), "-c1", "-W1", gw4],
+        subprocess.run([_trusted("ping", _PING_CANDIDATES), "-c1", "-W1", "-I", iface, "--", gw4],
                        capture_output=True, check=False)
         time.sleep(0.3)
-        proc = subprocess.run(
-            [ip_bin, "neigh", "show", gw4], capture_output=True, text=True, check=False
-        )
+        proc = subprocess.run(show, capture_output=True, text=True, check=False)
     if "lladdr" not in proc.stdout:
         print("anon-leak-inject: could not resolve gateway MAC for %s" % gw4, file=sys.stderr)
         sys.exit(1)
@@ -407,7 +409,7 @@ def own_mac(iface: str) -> bytes:
     ## eth0. A subprocess inherits the ws netns, so `ip link show <iface>` returns
     ## the ws veth's own MAC.
     proc = subprocess.run(
-        [_trusted("ip", _IP_CANDIDATES), "link", "show", iface],
+        [_trusted("ip", _IP_CANDIDATES), "link", "show", "dev", iface],
         capture_output=True, text=True, check=False
     )
     if "link/ether" not in proc.stdout:
@@ -488,6 +490,11 @@ def build_frames(args: argparse.Namespace, index: int = 0) -> tuple[bytes, list[
     return ethertype, [l3]
 
 
+def ipv4_address(text: str) -> str:
+    """argparse type: one IPv4 address, not a prefix that would match any neighbor."""
+    return str(ipaddress.IPv4Address(text))
+
+
 def ranged_int(low: int, high: int):
     """argparse type: an int in [low, high], else a clean usage error (not a
     struct.error traceback deep in packet construction)."""
@@ -506,7 +513,7 @@ def main() -> None:
         choices=["tcp6", "tcp4", "icmp6", "icmp4", "udp6", "frag6", "frag6set", "frag6overlap", "frag6tinyfirst", "exthdr6", "rawip6", "udp4", "frag4set", "frag4overlap", "srcroute4", "srcroute4active", "rawip4"],
     )
     parser.add_argument("--iface", default="eth0")
-    parser.add_argument("--gw4", required=True, help="gateway IPv4 for MAC resolution")
+    parser.add_argument("--gw4", required=True, type=ipv4_address, help="gateway IPv4 for MAC resolution")
     parser.add_argument("--src", required=True)
     parser.add_argument("--dst", required=True)
     parser.add_argument("--sport", type=ranged_int(0, 0xFFFF), default=41444)
@@ -521,7 +528,7 @@ def main() -> None:
     ## Resolve the L2 addresses ONCE (MAC resolution runs a subprocess); the L3
     ## bytes are rebuilt per iteration -- cheap struct packing, and it lets a
     ## multi-frame proto vary its fragment id per datagram.
-    l2 = resolve_gw_mac(args.gw4) + own_mac(args.iface)
+    l2 = resolve_gw_mac(args.gw4, args.iface) + own_mac(args.iface)
 
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
     sock.bind((args.iface, 0))
