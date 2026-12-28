@@ -127,7 +127,8 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
         self.assertEqual(self._c("nope")["status"], alt.ERROR)
 
     def test_garbage_candidates_type_is_inconclusive_not_crash(self):
-        for cands in ("oops", None, {}):
+        bad: list[Any] = ["oops", None, {}]
+        for cands in bad:
             res = self._c({"ice_candidates": cands, "tor_check": TOR_EXIT})
             self.assertEqual(res["status"], alt.ERROR)
 
@@ -148,8 +149,8 @@ class MarionetteProtocolTest(unittest.TestCase):
             return alt.marionette_run_script("x", 20)
 
     def _replies(self, script_result):
-        return [self._frame(obj) for obj in
-                ({"hello": 1}, [1, 1, None, {}], [1, 2, None, {}], [1, 3, None, script_result])]
+        replies: list[Any] = [{"hello": 1}, [1, 1, None, {}], [1, 2, None, {}], [1, 3, None, script_result]]
+        return [self._frame(obj) for obj in replies]
 
     def test_coalesced_frames_and_unrelated_ones(self):
         frames = self._replies({"value": {"a": 1}})
