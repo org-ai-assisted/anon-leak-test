@@ -244,6 +244,17 @@ class RunProbesReturnTest(unittest.TestCase):
             '{"results": [{"probe": "tor-confirm", "status": "FAIL"}, 0, {"probe": []}]}')
         self.assertEqual(gw.run_probes("/repo", 15)[0], gw.FAIL)
 
+    def test_any_probe_leak_fails_the_run(self):
+        for leaking in ("icmp-clearnet", "udp-clearnet"):
+            gw.subprocess.run = lambda *a, _l=leaking, **k: _FakeCompleted(
+                '{"results": [{"probe": "gateway-craft", "status": "WARN", "detail": {}},'
+                ' {"probe": "%s", "status": "FAIL"},'
+                ' {"probe": "tor-confirm", "status": "PASS", "elapsed_seconds": 0}]}' % _l)
+            for capture in ((None, "dead capture"), ({"1.1.1.1": 0}, None)):
+                with mock.patch.object(gw, "run_capture", lambda *a, _c=capture: _c), \
+                     mock.patch("builtins.print"):
+                    self.assertEqual(gw.main(["--settle", "0"]), 1, (leaking, capture))
+
     def test_bad_extra_fields_keep_a_reported_leak(self):
         for seconds in ("null", '"x"', "[]", "1" + "0" * 400):
             gw.subprocess.run = lambda *a, _s=seconds, **k: _FakeCompleted(

@@ -171,14 +171,15 @@ def run_capture(capture_seconds, targets):
         return None, (completed.stderr.strip() or f"capture exit {completed.returncode}")
     hits = parse_hit_lines(completed.stdout, targets)
     ## A packet seen before an early end is still a leak; only zero hits are worthless then.
-    if "CAP OK" not in completed.stdout.splitlines() and not any(hits.values()):
+    if "CAP OK" not in completed.stdout.splitlines() and not any(n > 0 for n in hits.values()):
         return None, "dead capture (tcpdump failed to start or ended early)"
     return hits, None
 
 
 def run_probes(repo, duration):
     """Fire the probes inside anon-whonix during the capture and return
-    (tor_confirm, gateway_craft, craft_detail, tor_confirm_seconds). The first two are
+    (liveness, gateway_craft, craft_detail, tor_confirm_seconds). liveness is the
+    tor-confirm status, or FAIL if any probe reports a leak. The first two are
     POSITIVE CONTROLS: tor-confirm PASS proves Tor egress works
     (so a zero-hit capture is meaningful, not a dead-link false pass) and FAIL means the
     workstation itself saw non-Tor egress; gateway-craft PASS proves the crafted evasion
@@ -206,6 +207,8 @@ def run_probes(repo, duration):
         tor = by_probe.get("tor-confirm", {})
         craft = by_probe.get("gateway-craft", {})
         liveness, craft_status = tor.get("status", ERROR), craft.get("status", ERROR)
+        if any(res.get("status") == FAIL for res in by_probe.values()):
+            liveness = FAIL
     except (ValueError, TypeError, AttributeError, RecursionError):
         return ERROR, ERROR, {}, 0
     ## Parsed apart from the statuses: a bad extra field must not erase a reported leak.
@@ -258,7 +261,7 @@ def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True
         return verdict
     if liveness == FAIL:
         return {**base, "status": FAIL,
-                "message": "workstation tor-confirm FAILED (egress not via Tor) -- a leak, "
+                "message": "a workstation probe FAILED (egress not via Tor) -- a leak, "
                            "independent of the gateway capture"}
     if liveness != PASS:
         return {**base, "status": ERROR,
