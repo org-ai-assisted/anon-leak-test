@@ -790,7 +790,7 @@ def classify_browser_webrtc(data, local_ips=None):
                       "browser's own Tor exit was NOT checked", detail)
     if verdict["status"] == PASS:
         verdict["message"] = ("browser egress via Tor and no routable WebRTC candidate "
-                              f"(exit {tor_check.get('IP')})")
+                              f"(exit {verdict['detail']['IP']})")
     return verdict
 
 
