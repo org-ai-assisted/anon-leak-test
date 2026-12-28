@@ -43,8 +43,16 @@ import sys
 ## the forged-source doc IP is watched because a forged-source redirect-reply leak
 ## lands on it (its un-NAT'd source), not on the probe's destination. A leak = any
 ## of these leaving the gateway.
+## The IPv6 pair is what gateway-craft's v6 matrix uses.
 CRAFT_SRC = "198.51.100.99"
-DEFAULT_TARGETS = ("1.1.1.1", "162.159.200.123", CRAFT_SRC)
+CRAFT_SRC6 = "2001:db8:beef::99"
+DEFAULT_TARGETS = ("1.1.1.1", "162.159.200.123", CRAFT_SRC,
+                   "2606:4700:4700::1111", CRAFT_SRC6)
+
+## tcpdump outlives the requested window by this much.
+CAPTURE_SLACK = 3
+## Longest run of the retrying tor-confirm (3 attempts), on top of the emit phase.
+TOR_CONFIRM_BUDGET = 200
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -54,23 +62,21 @@ ERROR = "ERROR"
 
 def resolve_targets(cli_targets):
     """Assemble the watch list, returning (canonical_targets, bad) where `bad` is the
-    first rejected value (else None). Always includes CRAFT_SRC (a forged-source leak
-    lands on it). Every target is spliced into a remote 'sh -c' capture command, so
+    first rejected value (else None). Always includes DEFAULT_TARGETS: the battery probes
+    exactly those whatever is watched, so dropping one would miss its leak. Every target is spliced into a remote 'sh -c' capture command, so
     each is parsed as an IP and REPLACED by its canonical string form -- so only
     [0-9a-f:.] can reach the shell. An IPv6 zone id (fe80::1%...) is rejected because
     ipaddress accepts arbitrary scope text verbatim (a shell-injection vector)."""
-    raw = tuple(cli_targets) if cli_targets else DEFAULT_TARGETS
-    if CRAFT_SRC not in raw:
-        raw = raw + (CRAFT_SRC,)
     canonical: list[str] = []
-    for target in raw:
+    for target in DEFAULT_TARGETS + tuple(cli_targets or ()):
         try:
             ip = ipaddress.ip_address(target)
         except ValueError:
             return tuple(canonical), target
         if getattr(ip, "scope_id", None) is not None:
             return tuple(canonical), target
-        canonical.append(str(ip))
+        if str(ip) not in canonical:
+            canonical.append(str(ip))
     return tuple(canonical), None
 
 
@@ -123,7 +129,7 @@ def gateway_verdict(hits_by_dest):
     }
 
 
-def run_capture(capture_seconds, targets, capture_seconds_slack=3):
+def run_capture(capture_seconds, targets):
     """Capture on sys-leaktest for `capture_seconds` (which the caller sets to
     settle + duration, so the settle delay does NOT eat the window and the probes,
     which start after settle, still fall inside it) and return (hits_by_target, error).
@@ -144,7 +150,7 @@ def run_capture(capture_seconds, targets, capture_seconds_slack=3):
     ## caller treats the zero counts as inconclusive, not a false "no leak".
     remote = (
         'set -e; tmp="$(mktemp)"; '
-        f'sudo -n timeout {capture_seconds + capture_seconds_slack} '
+        f'sudo -n timeout {capture_seconds + CAPTURE_SLACK} '
         f'tcpdump --interface any --no-promiscuous-mode -n -w "$tmp" -- {bpf} >/dev/null 2>&1 || true; '
         'if sudo -n tcpdump -r "$tmp" >/dev/null 2>&1; then printf "CAP OK\\n"; else printf "CAP DEAD\\n"; fi; '
         f'for t in {targets_sh}; do '
@@ -168,12 +174,14 @@ def run_capture(capture_seconds, targets, capture_seconds_slack=3):
 
 
 def run_probes(repo, duration):
-    """Fire the probes inside anon-whonix during the capture and return two POSITIVE
-    CONTROLS as (tor_confirm, gateway_craft): tor-confirm PASS proves Tor egress works
+    """Fire the probes inside anon-whonix during the capture and return
+    (tor_confirm, gateway_craft, craft_detail, tor_confirm_seconds). The first two are
+    POSITIVE CONTROLS: tor-confirm PASS proves Tor egress works
     (so a zero-hit capture is meaningful, not a dead-link false pass) and FAIL means the
     workstation itself saw non-Tor egress; gateway-craft PASS proves the crafted evasion
     packets were actually emitted (so their zero hits mean the gateway dropped them, not
-    that they never fired). Anything else is ERROR (inconclusive)."""
+    that they never fired). Anything else is ERROR (inconclusive). tor-confirm runs last and
+    needs no capture, so its duration tells the caller when the emit phase was over."""
     remote_cmd = ["run", "--workdir", repo, "--", "sudo", "./usr/bin/anon-leak-test",
                   "--probe", "tor-confirm", "--probe", "icmp-clearnet",
                   "--probe", "udp-clearnet", "--probe", "gateway-craft",
@@ -182,21 +190,28 @@ def run_probes(repo, duration):
         completed = subprocess.run(
             ["anon-whonix-run", *remote_cmd],
             capture_output=True, text=True, errors="replace",
-            timeout=duration + 60, check=False,
+            timeout=duration + TOR_CONFIRM_BUDGET, check=False,
         )
     except (subprocess.SubprocessError, OSError):
-        return ERROR, ERROR, {}
+        return ERROR, ERROR, {}, 0
     try:
         summary = extract_json_object(completed.stdout)
     except ValueError:
-        return ERROR, ERROR, {}
+        return ERROR, ERROR, {}, 0
     by_probe = {res.get("probe"): res for res in summary.get("results", [])}
-    tor = by_probe.get("tor-confirm", {}).get("status", ERROR)
+    tor = by_probe.get("tor-confirm", {})
     craft = by_probe.get("gateway-craft", {})
-    return tor, craft.get("status", ERROR), craft.get("detail", {})
+    return (tor.get("status", ERROR), craft.get("status", ERROR), craft.get("detail", {}),
+            tor.get("elapsed_seconds", 0))
 
 
-def gateway_result(hits, liveness, craft, craft_detail=None):
+def window_covers_emission(probes_seconds, tor_confirm_seconds, window_seconds):
+    """True if the emit phase ended inside the capture window. Both durations count from the
+    launch of the capture, which starts listening later than that and so also ends later."""
+    return probes_seconds - tor_confirm_seconds <= window_seconds
+
+
+def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True):
     """Combine capture hits with the two POSITIVE CONTROLS (tor-confirm, gateway-craft).
 
     A zero-hit capture only means "no leak" if the probes actually flowed during the
@@ -204,6 +219,7 @@ def gateway_result(hits, liveness, craft, craft_detail=None):
     emitted) yields the same zero hits, so it must be ERROR (inconclusive), never PASS.
     A real hit is a leak regardless of the controls. gateway-craft reports WARN when it
     emitted (its own verdict is this capture, not a reply), so WARN counts as "emitted".
+    window_covered=False means the capture may have ended before the last vector.
     """
     craft_detail = craft_detail or {}
     ws_blocked = craft_detail.get("ws_blocked") or []
@@ -212,6 +228,9 @@ def gateway_result(hits, liveness, craft, craft_detail=None):
     ## firewall disabled). Surface it so a PASS does not overclaim coverage.
     ws_note = (f" (NOTE: {', '.join(ws_blocked)} were blocked at the workstation firewall, "
                "so the gateway was not tested for them)") if ws_blocked else ""
+    ipv6_status = craft_detail.get("ipv6_status") or ""
+    if ipv6_status.startswith(ERROR):
+        ws_note += f" (NOTE: IPv6 was not tested: {ipv6_status})"
     base = {"hits": hits, "liveness": liveness, "craft": craft, "ws_blocked": ws_blocked}
     leaked = sorted(ip for ip, n in hits.items() if n > 0)
     if leaked:
@@ -229,8 +248,12 @@ def gateway_result(hits, liveness, craft, craft_detail=None):
                            "dead-link false pass -- inconclusive"}
     if craft not in (PASS, WARN):
         return {**base, "status": ERROR,
-                "message": f"crafted evasion packets did not emit (gateway-craft={craft}); "
+                "message": f"crafted evasion packets did not all emit (gateway-craft={craft}); "
                            "their zero hits would be a dead-emit false pass -- inconclusive"}
+    if not window_covered:
+        return {**base, "status": ERROR,
+                "message": "the capture may have ended before the last crafted packet; "
+                           "zero hits are inconclusive -- raise --duration"}
     verdict = gateway_verdict(hits)
     verdict.update(base)
     verdict["message"] += ws_note
@@ -258,13 +281,13 @@ def parse_args(argv):
         # Feeds the capture WATCH list (resolve_targets -> BPF dst filter) ONLY. The
         # probe battery is not target-parameterized here (run_probes forwards no target
         # flags), so do not claim it probes these -- it does not.
-        help="clearnet target IP to WATCH in the capture (repeatable); default: "
-             "the ICMP+NTP defaults",
+        help="extra clearnet IP to WATCH in the capture (repeatable); the addresses "
+             "the probes use are always watched",
     )
     parser.add_argument(
-        "--duration", type=_min_int(5), default=15,
-        help="capture window in seconds AFTER settle (>=5 to cover the probe emit "
-             "phase; the capture runs settle+duration+slack, default 15)",
+        "--duration", type=_min_int(5), default=90,
+        help="capture window in seconds AFTER settle (>=5); must cover the probe emit "
+             "phase, else the result is ERROR (default: 90)",
     )
     parser.add_argument(
         "--workdir", default="/home/user/private-sources/anon-leak-test",
@@ -299,9 +322,12 @@ def main(argv=None):
     ## Start the capture, let tcpdump come up, THEN probe -- so the probe packets fall
     ## inside the capture window rather than racing tcpdump's startup.
     cap_thread = threading.Thread(target=_cap)
+    started = time.monotonic()
     cap_thread.start()
     time.sleep(args.settle)
-    liveness, craft, craft_detail = run_probes(args.workdir, args.duration)
+    liveness, craft, craft_detail, tor_seconds = run_probes(args.workdir, args.duration)
+    window_covered = window_covers_emission(time.monotonic() - started, tor_seconds,
+                                            args.settle + args.duration + CAPTURE_SLACK)
     cap_thread.join()
 
     if capture_out.get("hits") is None:
@@ -309,7 +335,8 @@ def main(argv=None):
                    "message": f"gateway capture could not run: {capture_out.get('error')}",
                    "hits": {}, "liveness": liveness, "craft": craft}
     else:
-        verdict = gateway_result(capture_out["hits"], liveness, craft, craft_detail)
+        verdict = gateway_result(capture_out["hits"], liveness, craft, craft_detail,
+                                 window_covered)
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
     summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}

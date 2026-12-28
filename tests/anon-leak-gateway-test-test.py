@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import os
 import unittest
+from unittest import mock
 from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,8 +158,8 @@ class RunCaptureDeadCaptureTest(unittest.TestCase):
 
 
 class RunProbesReturnTest(unittest.TestCase):
-    ## run_probes must ALWAYS return a 3-tuple (tor, craft, detail): main unpacks
-    ## three values, so a 2-tuple on a subprocess failure would crash instead of
+    ## run_probes must ALWAYS return (tor, craft, detail, tor seconds): main unpacks
+    ## four values, so a shorter tuple on a subprocess failure would crash instead of
     ## giving the fail-closed ERROR verdict.
     def setUp(self):
         self._orig = gw.subprocess.run
@@ -166,13 +167,13 @@ class RunProbesReturnTest(unittest.TestCase):
     def tearDown(self):
         gw.subprocess.run = self._orig
 
-    def test_subprocess_failure_returns_triple(self):
+    def test_subprocess_failure_returns_all_values(self):
         def boom(*_a, **_k):
             raise FileNotFoundError("anon-whonix-run not on PATH")
         gw.subprocess.run = boom
         out = gw.run_probes("/no/such/repo", 15)
-        self.assertEqual(out, (gw.ERROR, gw.ERROR, {}))
-        liveness, craft, detail = out  # must not raise
+        self.assertEqual(out, (gw.ERROR, gw.ERROR, {}, 0))
+        liveness, craft, detail, seconds = out  # must not raise
 
 
 class ResolveTargetsTest(unittest.TestCase):
@@ -187,6 +188,20 @@ class ResolveTargetsTest(unittest.TestCase):
         self.assertIsNone(bad)
         self.assertIn(gw.CRAFT_SRC, targets)
         self.assertIn("1.1.1.1", targets)
+
+    def test_every_probed_address_is_watched(self):
+        ## the watch list must match what the battery uses, whatever --target says
+        path = os.path.join(HERE, "..", "usr", "bin", "anon-leak-test")
+        loader = importlib.machinery.SourceFileLoader("anon_leak_test_defaults", path)
+        spec = importlib.util.spec_from_loader("anon_leak_test_defaults", loader)
+        assert spec is not None
+        cli: Any = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli)
+        for cli_targets in (None, ["9.9.9.9"]):
+            targets, _bad = gw.resolve_targets(cli_targets)
+            for addr in (cli.DEFAULT_CLEARNET_IPV4, cli.DEFAULT_NTP_IPV4, cli.DEFAULT_CRAFT_SRC,
+                         cli.DEFAULT_CLEARNET_IPV6, cli.DEFAULT_CRAFT_SRC6):
+                self.assertIn(addr, targets)
 
     def test_shell_injection_target_rejected(self):
         ## targets are spliced into a remote 'sh -c' -- a metacharacter payload must fail closed.
@@ -236,7 +251,33 @@ class TargetHelpHonestyTest(unittest.TestCase):
         self.assertEqual(params, ["repo", "duration"])
 
 
+class CaptureWindowTest(unittest.TestCase):
+    def test_emission_must_end_inside_the_window(self):
+        ## a slow tor-confirm runs after the emit phase and does not count against it
+        self.assertTrue(gw.window_covers_emission(200, 150, 98))
+        self.assertFalse(gw.window_covers_emission(110, 5, 98))
+
+    def test_uncovered_emission_is_inconclusive(self):
+        res = gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN, {}, window_covered=False)
+        self.assertEqual(res["status"], gw.ERROR)
+
+    def test_hit_fails_even_if_the_window_was_short(self):
+        res = gw.gateway_result({"1.1.1.1": 1}, gw.PASS, gw.WARN, {}, window_covered=False)
+        self.assertEqual(res["status"], gw.FAIL)
+
+    def test_probe_timeout_allows_the_tor_confirm_retries(self):
+        with mock.patch.object(gw.subprocess, "run", side_effect=OSError) as run:
+            gw.run_probes("/repo", 15)
+        self.assertGreaterEqual(run.call_args.kwargs["timeout"], 15 + 3 * 55 + 2 * 3)
+
+
 class CraftControlTest(unittest.TestCase):
+    def test_untested_ipv6_is_surfaced_in_pass_message(self):
+        v = gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN,
+                              {"ipv6_status": "ERROR: no live global-IPv6 path"})
+        self.assertEqual(v["status"], gw.PASS)
+        self.assertIn("IPv6 was not tested", v["message"])
+
     def test_craft_warn_counts_as_emitted(self):
         ## gateway-craft reports WARN on a successful emit (its verdict is this capture).
         self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN)["status"], gw.PASS)

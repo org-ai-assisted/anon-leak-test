@@ -92,6 +92,9 @@ It carries a **positive control**: during the capture it also runs the workstati
 `tor-confirm` probe. A zero-hit capture is reported `PASS` only if Tor egress was
 confirmed working at the time; if connectivity could not be confirmed (e.g. the gateway
 was not routing) the result is `ERROR` (inconclusive), never a dead-link false pass.
+The same holds if a crafted packet could not be sent, or if the capture window
+(`--duration`) may have ended before the last one. A `PASS` says so when IPv6 was not
+tested because the workstation has no IPv6 route.
 
 sys-leaktest must be a functioning NetVM when tested -- boot it in **unrestricted admin
 mode** (a normal boot that keeps `ip_forward=1` and NetVM routing up), NOT sysmaint mode

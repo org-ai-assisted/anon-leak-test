@@ -373,6 +373,15 @@ class GatewayCraftDelegatorTest(unittest.TestCase):
         self.assertEqual(res["status"], alt.ERROR)
         self.assertEqual(res["detail"]["sent"], [])
 
+    def test_partial_emission_is_error(self):
+        ## an unsent vector has no capture hit either, which must not read as "dropped"
+        self._force_root()
+        alt.run_injector = lambda *a: "boom" if a[5] == "icmp4" else None
+        res = alt.probe_gateway_craft("1.1.1.1", "198.51.100.99")
+        self.assertEqual(res["status"], alt.ERROR)
+        self.assertEqual(res["detail"]["failed"], ["icmp4"])
+        self.assertIn("icmp4", res["message"])
+
     def test_missing_injector_is_error(self):
         self._force_root()
         alt.find_injector = lambda: None

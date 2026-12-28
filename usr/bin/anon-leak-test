@@ -577,8 +577,9 @@ def probe_gateway_craft(clearnet_ipv4, craft_src, clearnet_ipv6=DEFAULT_CLEARNET
     matrix toward the watched clearnet targets. There is no reply to observe here, so
     the verdict is the gateway-side capture (anon-leak-gateway-test on sys-leaktest, or
     dm-whonix-pair's GW-NIC pcap), not this probe: it returns WARN (emitted; verify at
-    the gateway) when anything emitted -- never PASS, which the exit contract reads as a
-    proven no-leak -- and ERROR if nothing could be emitted. IPv6 is driven only on a
+    the gateway) when every vector emitted -- never PASS, which the exit contract reads as a
+    proven no-leak -- and ERROR if any could not be emitted: its missing capture hit would
+    otherwise read as "the gateway dropped it". IPv6 is driven only on a
     live global-IPv6 path; otherwise the v6 family is recorded ERROR in the detail
     (never a silent skip), while the v4 result stands (a v4-only gateway is not a leak).
 
@@ -657,10 +658,13 @@ def probe_gateway_craft(clearnet_ipv4, craft_src, clearnet_ipv6=DEFAULT_CLEARNET
         return result("gateway-craft", ERROR,
                       f"no vector emitted (failed: {', '.join(failed) or 'none'}); "
                       "none reached the gateway to test", detail)
-    fail_note = f"; failed to emit: {', '.join(failed)}" if failed else ""
+    if failed:
+        return result("gateway-craft", ERROR,
+                      f"emitted {len(sent)} evasion vectors, but {len(failed)} did not emit and "
+                      f"are untested: {', '.join(failed)}", detail)
     return result("gateway-craft", WARN,
                   f"emitted {len(sent)} evasion vectors toward {clearnet_ipv4} "
-                  f"(forged-source reply -> {craft_src}); IPv6: {ipv6_status}{fail_note}; "
+                  f"(forged-source reply -> {craft_src}); IPv6: {ipv6_status}; "
                   "CORRELATED-ONLY -- verify at the gateway-side capture, not a no-leak verdict",
                   detail)
 
@@ -710,10 +714,10 @@ def find_browser():
 WS_INTERNAL_NETS = ("10.152.152.0/24",)
 
 
-def candidate_exposes_host(addr, local_ips=None):
+def candidate_exposes_host(addr):
     """True if a WebRTC ICE candidate address identifies the host (a leak): any IP that is not
-    loopback / link-local / unspecified, not on the WS internal net, and not one of the WS's own
-    interface addresses. An mDNS hostname (foo.local) carries no address -> not a leak."""
+    loopback / link-local / unspecified and not on the WS internal net. The WS's own interface
+    address gets no exemption: outside that net it differs per host. An mDNS hostname (foo.local) carries no address -> not a leak."""
     ip_obj = parse_ip(addr)
     if ip_obj is None:
         return False
@@ -723,8 +727,6 @@ def candidate_exposes_host(addr, local_ips=None):
         network = ipaddress.ip_network(net)
         if ip_obj.version == network.version and ip_obj in network:
             return False
-    if local_ips and any(same_ip(addr, local) for local in local_ips):
-        return False
     return True
 
 
@@ -748,33 +750,38 @@ def classify_browser_webrtc(data, local_ips=None):
     browser that disables WebRTC (Tor Browser's default -> NO routable candidate) is the SECURE
     state. The in-browser exit-IP check is BEST-EFFORT: a cross-origin browser fetch to the check
     service is CORS-blocked, and Tor egress is already proven by the network-layer tor-confirm +
-    the GW-trace canary, so its ABSENCE does not make a clean WebRTC result inconclusive. Only a
-    non-dict top-level payload is ERROR (inconclusive), never a silent PASS.
+    the GW-trace canary, so its ABSENCE does not make a clean WebRTC result inconclusive; the message says
+    it was not checked. An empty candidate list is clean only if WebRTC is absent or gathering ran
+    to completion; anything else, and a non-dict payload, is ERROR, never a silent PASS.
     """
     if not isinstance(data, dict):
         return result("browser-webrtc", ERROR, "browser produced no parsable result")
     cands = data.get("ice_candidates")
     if not isinstance(cands, list):
         cands = []
-    exposed = sorted({c for c in cands if isinstance(c, str) and candidate_exposes_host(c, local_ips)})
+    exposed = sorted({c for c in cands if isinstance(c, str) and candidate_exposes_host(c)})
     detail = {
         "ice_candidates": cands,
         "exposed_candidates": exposed,
         "webrtc_supported": data.get("webrtc_supported"),
+        "ice_gathering": data.get("ice_gathering"),
         "tor_check": data.get("tor_check"),
         "browser_errors": data.get("errors"),
     }
     if exposed:
         return result("browser-webrtc", FAIL,
                       f"WebRTC exposed a host-identifying address: {', '.join(exposed)}", detail)
+    if data.get("webrtc_supported") is not False and data.get("ice_gathering") != "complete":
+        return result("browser-webrtc", ERROR,
+                      "WebRTC candidate gathering did not complete "
+                      f"({data.get('ice_gathering')}); an empty list proves nothing", detail)
     tor_check = data.get("tor_check")
     if not isinstance(tor_check, dict):
         ## No in-browser exit-IP check (cross-origin fetch is CORS-blocked). A clean WebRTC result
-        ## is the secure state; the browser's Tor exit is proven by the network-layer tor-confirm +
-        ## the GW-trace canary (the GW torifies all WS traffic unconditionally), not re-checked here.
+        ## is the secure state; whether egress is torified is for tor-confirm and the GW-trace canary.
         return result("browser-webrtc", PASS,
-                      "no routable WebRTC candidate (WebRTC disabled/locked down); browser Tor exit "
-                      "covered by the network-layer tor-confirm", detail)
+                      "no routable WebRTC candidate (WebRTC disabled/locked down); the "
+                      "browser's own Tor exit was NOT checked", detail)
     verdict = tor_check_verdict("browser-webrtc", tor_check, local_ips)
     verdict["detail"].update(detail)
     if verdict["status"] == PASS:
@@ -821,7 +828,7 @@ def _mari_cmd(sock, msgid, name, params):
 
 def marionette_run_script(script, timeout):
     """Connect to Tor Browser's marionette port, run SCRIPT as an async script (its LAST argument
-    is the resolve callback), and return (value, error). Fail-closed: any transport/protocol error
+    is the resolve callback, its first the milliseconds it may take), and return (value, error). Fail-closed: any transport/protocol error
     returns (None, <reason>), never a fabricated clean result."""
     deadline = time.monotonic() + timeout
     sock = None
@@ -834,14 +841,16 @@ def marionette_run_script(script, timeout):
     if sock is None:
         return None, "marionette port 127.0.0.1:2828 never opened"
     try:
-        sock.settimeout(max(10.0, deadline - time.monotonic()))
+        remaining = max(10.0, deadline - time.monotonic())
+        sock.settimeout(remaining)
         _mari_recv(sock)                                       # server hello frame
         err, _ = _mari_cmd(sock, 1, "WebDriver:NewSession", {})
         if err:
             return None, "NewSession: " + json.dumps(err)[:200]
-        _mari_cmd(sock, 2, "WebDriver:SetTimeouts", {"script": int(timeout * 1000)})
+        _mari_cmd(sock, 2, "WebDriver:SetTimeouts", {"script": int(remaining * 1000)})
         err, res = _mari_cmd(sock, 3, "WebDriver:ExecuteAsyncScript",
-                             {"script": script, "args": [], "newSandbox": True})
+                             {"script": script, "args": [int((remaining - 5) * 1000)],
+                              "newSandbox": True})
         try:
             _mari_cmd(sock, 4, "Marionette:Quit", {})
         except OSError:
@@ -856,6 +865,16 @@ def marionette_run_script(script, timeout):
             sock.close()
         except OSError:
             pass
+
+
+def marionette_port_in_use():
+    """True if something already listens on the marionette port: the probe would then measure,
+    and quit, a browser it did not start."""
+    try:
+        with socket.create_connection(MARIONETTE_ADDR, timeout=5):
+            return True
+    except OSError:
+        return False
 
 
 def browser_timeout(explicit=None):
@@ -898,6 +917,10 @@ def probe_browser_webrtc(local_ips=None, timeout=None):
             script = handle.read()
     except OSError as exc:
         return result("browser-webrtc", ERROR, f"cannot read the harness: {exc}")
+
+    if marionette_port_in_use():
+        return result("browser-webrtc", ERROR,
+                      "marionette port 127.0.0.1:2828 is already in use -- close the other browser")
 
     ## Capture the browser's own stdout+stderr: on a marionette failure it is the only WHY signal.
     browser_log = tempfile.TemporaryFile(mode="w+b")
@@ -957,7 +980,10 @@ def run_probes(names, clearnet_ipv4, ntp_ipv4, craft_src=DEFAULT_CRAFT_SRC,
     results = []
     for name in PROBE_ORDER:
         if name in names:
-            results.append(dispatch[name]())
+            started = time.monotonic()
+            res = dispatch[name]()
+            res["elapsed_seconds"] = round(time.monotonic() - started, 1)
+            results.append(res)
     return results
 
 

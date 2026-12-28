@@ -13,7 +13,10 @@
 
 import importlib.machinery
 import importlib.util
+import json
 import os
+import socket
+import subprocess
 import unittest
 from unittest import mock
 from typing import Any
@@ -31,6 +34,8 @@ TOR_EXIT = {"IsTor": True, "IP": "185.100.85.25"}
 
 class ClassifyBrowserWebrtcTest(unittest.TestCase):
     def _c(self, data, local_ips=None):
+        if isinstance(data, dict):
+            data = {"ice_gathering": "complete", **data}
         return alt.classify_browser_webrtc(data, local_ips=local_ips)
 
     def test_public_candidate_is_leak(self):
@@ -55,10 +60,27 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
                        "tor_check": TOR_EXIT})
         self.assertEqual(res["status"], alt.PASS)
 
-    def test_ws_interface_ip_via_local_ips_passes(self):
+    def test_own_interface_ip_off_the_ws_net_is_leak(self):
+        ## being the WS's own address does not make it non-identifying
         res = self._c({"ice_candidates": ["100.64.0.9"], "tor_check": TOR_EXIT},
                       local_ips={"100.64.0.9"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_incomplete_gathering_is_inconclusive(self):
+        for state in ("failed", "timeout", None):
+            res = self._c({"ice_candidates": [], "webrtc_supported": True,
+                           "ice_gathering": state, "tor_check": TOR_EXIT})
+            self.assertEqual(res["status"], alt.ERROR, state)
+
+    def test_incomplete_gathering_still_reports_a_leak(self):
+        res = self._c({"ice_candidates": ["8.8.8.8"], "webrtc_supported": True,
+                       "ice_gathering": "timeout"})
+        self.assertEqual(res["status"], alt.FAIL)
+
+    def test_absent_webrtc_needs_no_gathering(self):
+        res = self._c({"ice_candidates": [], "webrtc_supported": False, "ice_gathering": None})
         self.assertEqual(res["status"], alt.PASS)
+        self.assertIn("NOT checked", res["message"])
 
     def test_mdns_candidate_plus_tor_exit_passes(self):
         ## mDNS-obfuscated candidates (foo.local) expose no IP -> not routable
@@ -125,6 +147,54 @@ class FindBrowserTest(unittest.TestCase):
 
     def test_none_when_absent(self):
         self.assertIsNone(self._run())
+
+
+class MarionettePortTest(unittest.TestCase):
+    def test_foreign_listener_is_refused_before_launch(self):
+        with socket.create_server(("127.0.0.1", 0)) as server, \
+             mock.patch.object(alt, "MARIONETTE_ADDR", server.getsockname()), \
+             mock.patch.object(alt, "find_browser", lambda: "/bin/false"), \
+             mock.patch.object(alt.subprocess, "Popen") as popen:
+            res = alt.probe_browser_webrtc(timeout=1)
+        self.assertEqual(res["status"], alt.ERROR)
+        popen.assert_not_called()
+
+
+class HarnessTest(unittest.TestCase):
+    ## Runs the real harness script against stubbed browser APIs.
+    def _run(self, stubs, budget_ms=1000):
+        with open(alt.find_harness(), encoding="utf-8") as handle:
+            harness = handle.read()
+        program = (stubs + "\nconst harness = new Function(" + json.dumps(harness) + ");\n"
+                   "harness(" + str(budget_ms) + ", (out) => {"
+                   " console.log(JSON.stringify(out)); process.exit(0); });\n")
+        done = subprocess.run(["node", "-"], input=program, capture_output=True, text=True,
+                              timeout=30, check=True)
+        return json.loads(done.stdout)
+
+    PEER = ("globalThis.RTCPeerConnection = class { createDataChannel() {} close() {}"
+            " setLocalDescription() { %s } createOffer() { return %s; } };")
+    FETCH_OK = "globalThis.fetch = async () => ({ json: async () => ({ IsTor: true, IP: '1.2.3.4' }) });"
+    FETCH_STALLS = "globalThis.fetch = () => new Promise(() => {});"
+    ONE_CANDIDATE = "this.onicecandidate({ candidate: { address: '8.8.8.8' } });"
+
+    def test_completed_gathering(self):
+        out = self._run(self.PEER % (self.ONE_CANDIDATE + "this.onicecandidate({});",
+                                     "Promise.resolve({})") + self.FETCH_OK)
+        self.assertEqual(out["ice_gathering"], "complete")
+        self.assertEqual(out["ice_candidates"], ["8.8.8.8"])
+        self.assertTrue(out["tor_check"]["IsTor"])
+
+    def test_rejected_offer_is_failed(self):
+        out = self._run(self.PEER % ("", "Promise.reject(new Error('no'))") + self.FETCH_OK)
+        self.assertEqual(out["ice_gathering"], "failed")
+        self.assertEqual(alt.classify_browser_webrtc(out)["status"], alt.ERROR)
+
+    def test_stalled_gathering_and_fetch_still_return_candidates(self):
+        out = self._run(self.PEER % (self.ONE_CANDIDATE, "Promise.resolve({})") + self.FETCH_STALLS)
+        self.assertEqual(out["ice_gathering"], "timeout")
+        self.assertIsNone(out["tor_check"])
+        self.assertEqual(alt.classify_browser_webrtc(out)["status"], alt.FAIL)
 
 
 class BrowserTimeoutTest(unittest.TestCase):
