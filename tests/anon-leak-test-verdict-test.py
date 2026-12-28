@@ -314,7 +314,7 @@ class GatewayCraftDelegatorTest(unittest.TestCase):
                        for name in ("run_injector", "find_injector", "_default_route",
                                     "_own_addr", "find_trusted_binary")}
         self.addCleanup(self._restore)
-        self.calls = []
+        self.calls: list[tuple[str, str, str, tuple[str, ...]]] = []
         alt.find_injector = lambda: "/usr/bin/anon-leak-inject"
         alt.find_trusted_binary = lambda name, cands: "/usr/sbin/ip"
         alt._default_route = lambda ip_bin, v6=False: (None, None) if v6 else ("10.0.0.1", "eth0")
