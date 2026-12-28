@@ -12,6 +12,8 @@
 import importlib.machinery
 import importlib.util
 import os
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 from typing import Any
@@ -157,6 +159,35 @@ class RunCaptureDeadCaptureTest(unittest.TestCase):
         self.assertEqual(hits, {"1.1.1.1": 3})
 
 
+class RunCaptureShellTest(unittest.TestCase):
+    ## Runs the real remote snippet with stub sudo and tcpdump.
+    def _capture(self, seconds, tcpdump_body):
+        with tempfile.TemporaryDirectory() as stubs:
+            for name, body in (("sudo", 'shift; exec "$@"'), ("tcpdump", tcpdump_body)):
+                path = os.path.join(stubs, name)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("#!/bin/bash\n" + body + "\n")
+                os.chmod(path, 0o755)
+            real_run = subprocess.run
+            env = {**os.environ, "PATH": stubs + ":" + os.environ["PATH"]}
+
+            def run_locally(cmd, **kwargs):
+                return real_run(cmd[cmd.index("--") + 1:], env=env, **kwargs)
+            with mock.patch.object(gw, "CAPTURE_SLACK", 0), \
+                 mock.patch.object(gw.subprocess, "run", run_locally):
+                return gw.run_capture(seconds, ("1.1.1.1",))
+
+    def test_capture_that_lasts_is_accepted(self):
+        hits, err = self._capture(1, '[ "$1" = -r ] || sleep 20')
+        self.assertIsNone(err)
+        self.assertEqual(hits, {"1.1.1.1": 0})
+
+    def test_capture_that_ends_early_is_dead(self):
+        hits, err = self._capture(5, 'exit 0')
+        self.assertIsNone(hits)
+        self.assertIn("ended early", err)
+
+
 class RunProbesReturnTest(unittest.TestCase):
     ## run_probes must ALWAYS return (tor, craft, detail, tor seconds): main unpacks
     ## four values, so a shorter tuple on a subprocess failure would crash instead of
@@ -176,10 +207,18 @@ class RunProbesReturnTest(unittest.TestCase):
         liveness, craft, detail, seconds = out  # must not raise
 
     def test_malformed_report_is_inconclusive_not_a_crash(self):
-        for results in ('[{"probe": "tor-confirm", "elapsed_seconds": null}]',
-                        '[{"probe": "gateway-craft", "detail": 1}]', '[1]', '1'):
+        for results in ('[1]', '1', '{"a": 1}'):
             gw.subprocess.run = lambda *a, _r=results, **k: _FakeCompleted('{"results": %s}' % _r)
             self.assertEqual(gw.run_probes("/repo", 15), (gw.ERROR, gw.ERROR, {}, 0), results)
+
+    def test_bad_extra_fields_keep_a_reported_leak(self):
+        for seconds in ("null", '"x"', "[]", "1" + "0" * 400):
+            gw.subprocess.run = lambda *a, _s=seconds, **k: _FakeCompleted(
+                '{"results": [{"probe": "tor-confirm", "status": "FAIL", "elapsed_seconds": %s},'
+                ' {"probe": "gateway-craft", "status": "WARN", "detail": 1}]}' % _s)
+            tor, craft, _detail, tor_seconds = gw.run_probes("/repo", 15)
+            self.assertEqual((tor, craft), (gw.FAIL, gw.ERROR), seconds)
+            self.assertFalse(gw.window_covers_emission(10, tor_seconds, 98))
 
     def test_odd_detail_types_become_text(self):
         gw.subprocess.run = lambda *a, **k: _FakeCompleted(

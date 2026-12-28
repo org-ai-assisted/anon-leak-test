@@ -144,15 +144,16 @@ def run_capture(capture_seconds, targets):
     if not bpf:
         return {}, "no targets"
     targets_sh = " ".join(targets)
-    ## timeout bounds tcpdump; '|| true' so its SIGTERM exit does not abort the snippet.
+    ## timeout ends tcpdump and then exits 124; any other status means tcpdump ended early, so
+    ## later packets were missed.
     ## Then FAIL CLOSED on a dead capture: if tcpdump never ran (e.g. a bad timeout
     ## interval), the temp file is not a readable pcap, so emit 'CAP DEAD' and the
     ## caller treats the zero counts as inconclusive, not a false "no leak".
     remote = (
-        'set -e; tmp="$(mktemp)"; '
+        'set -e; tmp="$(mktemp)"; rc=0; '
         f'sudo -n timeout {capture_seconds + CAPTURE_SLACK} '
-        f'tcpdump --interface any --no-promiscuous-mode -n -w "$tmp" -- {bpf} >/dev/null 2>&1 || true; '
-        'if sudo -n tcpdump -r "$tmp" >/dev/null 2>&1; then printf "CAP OK\\n"; else printf "CAP DEAD\\n"; fi; '
+        f'tcpdump --interface any --no-promiscuous-mode -n -w "$tmp" -- {bpf} >/dev/null 2>&1 || rc="$?"; '
+        'if [ "$rc" = 124 ] && sudo -n tcpdump -r "$tmp" >/dev/null 2>&1; then printf "CAP OK\\n"; else printf "CAP DEAD\\n"; fi; '
         f'for t in {targets_sh}; do '
         r'printf "HIT %s %s\n" "$t" "$(sudo -n tcpdump -r "$tmp" -n dst host "$t" 2>/dev/null | wc -l)"; '
         'done; '
@@ -169,7 +170,7 @@ def run_capture(capture_seconds, targets):
     if completed.returncode != 0:
         return None, (completed.stderr.strip() or f"capture exit {completed.returncode}")
     if "CAP OK" not in completed.stdout.splitlines():
-        return None, "capture did not run (pcap unreadable -- dead capture, e.g. tcpdump failed to start)"
+        return None, "dead capture (tcpdump failed to start or ended early)"
     return parse_hit_lines(completed.stdout, targets), None
 
 
@@ -201,13 +202,21 @@ def run_probes(repo, duration):
         by_probe = {res.get("probe"): res for res in summary.get("results", [])}
         tor = by_probe.get("tor-confirm", {})
         craft = by_probe.get("gateway-craft", {})
-        detail = craft.get("detail", {})
-        return (tor.get("status", ERROR), craft.get("status", ERROR),
-                {"ws_blocked": [str(name) for name in detail.get("ws_blocked") or []],
-                 "ipv6_status": str(detail.get("ipv6_status") or "")},
-                float(tor.get("elapsed_seconds", 0)))
+        liveness, craft_status = tor.get("status", ERROR), craft.get("status", ERROR)
     except (ValueError, TypeError, AttributeError):
         return ERROR, ERROR, {}, 0
+    ## Parsed apart from the statuses: a bad extra field must not erase a reported leak.
+    try:
+        detail = craft.get("detail", {})
+        notes = {"ws_blocked": [str(name) for name in detail.get("ws_blocked") or []],
+                 "ipv6_status": str(detail.get("ipv6_status") or "")}
+    except (TypeError, AttributeError):
+        craft_status, notes = ERROR, {}
+    try:
+        tor_seconds = float(tor.get("elapsed_seconds", 0))
+    except (ValueError, TypeError, OverflowError):
+        tor_seconds = -1.0
+    return liveness, craft_status, notes, tor_seconds
 
 
 def window_covers_emission(probes_seconds, tor_confirm_seconds, window_seconds):
