@@ -63,11 +63,6 @@ one) succeeds against the local proxy. The probe forces IPv6 to
 cannot run (e.g. off-Tor, where that host is IPv4-only) it reports `ERROR`, not a
 false pass.
 
-Note on `ipv6-clearnet`: a bare TCP connect is not a leak test -- Whonix
-transparently torifies TCP, so a `connect()` to any address (even an unroutable
-one) succeeds against the local proxy. The probe therefore forces IPv6 to
-`check.torproject.org` and keys on whether that egress actually exits via Tor.
-
 ## Verdicts and exit code
 
 - `PASS` -- no leak on this vector.
