@@ -179,7 +179,8 @@ def run_capture(capture_seconds, targets):
 def run_probes(repo, duration):
     """Fire the probes inside anon-whonix during the capture and return
     (liveness, gateway_craft, craft_detail, tor_confirm_seconds). liveness is the
-    tor-confirm status, or FAIL if any probe reports a leak. The first two are
+    tor-confirm status, or FAIL if any probe reports a leak. gateway_craft is ERROR also if
+    the ICMP or UDP probe did not run. The first two are
     POSITIVE CONTROLS: tor-confirm PASS proves Tor egress works
     (so a zero-hit capture is meaningful, not a dead-link false pass) and FAIL means the
     workstation itself saw non-Tor egress; gateway-craft PASS proves the crafted evasion
@@ -202,13 +203,17 @@ def run_probes(repo, duration):
     ## what the capture saw.
     try:
         summary = extract_json_object(completed.stdout)
-        by_probe = {str(res.get("probe")): res for res in summary.get("results", [])
-                    if isinstance(res, dict)}
+        results = [res for res in summary.get("results", []) if isinstance(res, dict)]
+        by_probe = {str(res.get("probe")): res for res in results}
         tor = by_probe.get("tor-confirm", {})
         craft = by_probe.get("gateway-craft", {})
         liveness, craft_status = tor.get("status", ERROR), craft.get("status", ERROR)
-        if any(res.get("status") == FAIL for res in by_probe.values()):
+        if any(res.get("status") == FAIL for res in results):
             liveness = FAIL
+        ## A probe that did not run sent nothing for the capture to see.
+        if any(by_probe.get(name, {}).get("status") not in (PASS, FAIL)
+               for name in ("icmp-clearnet", "udp-clearnet")):
+            craft_status = ERROR
     except (ValueError, TypeError, AttributeError, RecursionError):
         return ERROR, ERROR, {}, 0
     ## Parsed apart from the statuses: a bad extra field must not erase a reported leak.
@@ -270,7 +275,7 @@ def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True
                            "dead-link false pass -- inconclusive"}
     if craft not in (PASS, WARN):
         return {**base, "status": ERROR,
-                "message": f"crafted evasion packets did not all emit (gateway-craft={craft}); "
+                "message": f"the leak probes did not all emit (gateway-craft={craft}); "
                            "their zero hits would be a dead-emit false pass -- inconclusive"}
     if not window_covered:
         return {**base, "status": ERROR,

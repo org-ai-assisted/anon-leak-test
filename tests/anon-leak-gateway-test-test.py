@@ -255,6 +255,21 @@ class RunProbesReturnTest(unittest.TestCase):
                      mock.patch("builtins.print"):
                     self.assertEqual(gw.main(["--settle", "0"]), 1, (leaking, capture))
 
+    def _main_with_statuses(self, icmp, udp):
+        gw.subprocess.run = lambda *a, **k: _FakeCompleted(
+            '{"results": [{"probe": "gateway-craft", "status": "WARN", "detail": {}},'
+            ' {"probe": "icmp-clearnet", "status": "%s"}, {"probe": "udp-clearnet", "status": "%s"},'
+            ' {"probe": "tor-confirm", "status": "PASS", "elapsed_seconds": 0}]}' % (icmp, udp))
+        with mock.patch.object(gw, "run_capture", lambda *a: ({"1.1.1.1": 0}, None)), \
+             mock.patch("builtins.print"):
+            return gw.main(["--settle", "0"])
+
+    def test_probe_that_did_not_run_is_inconclusive(self):
+        self.assertEqual(self._main_with_statuses("PASS", "PASS"), 0)
+        self.assertEqual(self._main_with_statuses("ERROR", "PASS"), 2)
+        self.assertEqual(self._main_with_statuses("PASS", "ERROR"), 2)
+        self.assertEqual(self._main_with_statuses("ERROR", "FAIL"), 1)
+
     def test_bad_extra_fields_keep_a_reported_leak(self):
         for seconds in ("null", '"x"', "[]", "1" + "0" * 400):
             gw.subprocess.run = lambda *a, _s=seconds, **k: _FakeCompleted(
