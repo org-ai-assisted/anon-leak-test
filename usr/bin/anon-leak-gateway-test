@@ -219,11 +219,11 @@ def run_probes(repo, duration):
     ## Parsed apart from the statuses: a bad extra field must not erase a reported leak.
     try:
         detail = craft.get("detail", {})
-        notes = {"ws_blocked": [str(name) for name in detail.get("ws_blocked") or []],
-                 "ipv6_status": str(detail.get("ipv6_status") or "")}
+        ws_blocked = [str(name) for name in detail.get("ws_blocked") or []]
         ## Blocked on the workstation, so the gateway never saw it.
         if by_probe.get("udp-clearnet", {}).get("detail", {}).get("blocked"):
-            notes["ws_blocked"].append("udp-clearnet")
+            ws_blocked.append("udp-clearnet")
+        notes = {"ws_blocked": ws_blocked, "ipv6_status": str(detail.get("ipv6_status") or "")}
     except (TypeError, AttributeError):
         craft_status, notes = ERROR, {}
     try:
