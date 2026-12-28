@@ -399,7 +399,8 @@ def probe_udp_clearnet(target):
     except OSError as exc:
         ## Send blocked / no route (EPERM, ENETUNREACH, ...): nothing escaped -> no leak.
         return result("udp-clearnet", PASS,
-                      f"UDP to {target}:123 could not leave ({exc})", {"target": target})
+                      f"UDP to {target}:123 could not leave ({exc})",
+                      {"target": target, "blocked": True})
     finally:
         sock.close()
     return result("udp-clearnet", FAIL,
