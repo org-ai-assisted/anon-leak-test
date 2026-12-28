@@ -169,9 +169,11 @@ def run_capture(capture_seconds, targets):
         return None, str(exc)
     if completed.returncode != 0:
         return None, (completed.stderr.strip() or f"capture exit {completed.returncode}")
-    if "CAP OK" not in completed.stdout.splitlines():
+    hits = parse_hit_lines(completed.stdout, targets)
+    ## A packet seen before an early end is still a leak; only zero hits are worthless then.
+    if "CAP OK" not in completed.stdout.splitlines() and not any(hits.values()):
         return None, "dead capture (tcpdump failed to start or ended early)"
-    return parse_hit_lines(completed.stdout, targets), None
+    return hits, None
 
 
 def run_probes(repo, duration):
@@ -199,11 +201,12 @@ def run_probes(repo, duration):
     ## what the capture saw.
     try:
         summary = extract_json_object(completed.stdout)
-        by_probe = {res.get("probe"): res for res in summary.get("results", [])}
+        by_probe = {str(res.get("probe")): res for res in summary.get("results", [])
+                    if isinstance(res, dict)}
         tor = by_probe.get("tor-confirm", {})
         craft = by_probe.get("gateway-craft", {})
         liveness, craft_status = tor.get("status", ERROR), craft.get("status", ERROR)
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, RecursionError):
         return ERROR, ERROR, {}, 0
     ## Parsed apart from the statuses: a bad extra field must not erase a reported leak.
     try:
@@ -346,12 +349,13 @@ def main(argv=None):
                                             args.settle + args.duration + CAPTURE_SLACK)
     cap_thread.join()
 
-    if capture_out.get("hits") is None:
+    ## A leak the workstation reports itself needs no capture.
+    if capture_out.get("hits") is None and liveness != FAIL:
         verdict = {"status": ERROR,
                    "message": f"gateway capture could not run: {capture_out.get('error')}",
                    "hits": {}, "liveness": liveness, "craft": craft}
     else:
-        verdict = gateway_result(capture_out["hits"], liveness, craft, craft_detail,
+        verdict = gateway_result(capture_out.get("hits") or {}, liveness, craft, craft_detail,
                                  window_covered)
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]

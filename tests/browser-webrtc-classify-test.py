@@ -132,6 +132,10 @@ class ClassifyBrowserWebrtcTest(unittest.TestCase):
             res = self._c({"ice_candidates": cands, "tor_check": TOR_EXIT})
             self.assertEqual(res["status"], alt.ERROR)
 
+    def test_garbage_candidates_keep_a_non_tor_exit(self):
+        res = self._c({"ice_candidates": "oops", "tor_check": {"IsTor": False, "IP": "203.0.113.7"}})
+        self.assertEqual(res["status"], alt.FAIL)
+
 
 class MarionetteProtocolTest(unittest.TestCase):
     ## Feeds canned server bytes through a real socket pair.

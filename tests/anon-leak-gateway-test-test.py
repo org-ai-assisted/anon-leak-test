@@ -188,6 +188,29 @@ class RunCaptureShellTest(unittest.TestCase):
         self.assertIn("ended early", err)
 
 
+    def test_leak_seen_before_an_early_end_is_kept(self):
+        hits, err = self._capture(5, '[ "$1" != -r ] || echo "IP 10.0.0.1 > 1.1.1.1: ICMP"')
+        self.assertIsNone(err)
+        self.assertEqual(hits, {"1.1.1.1": 1})
+
+
+class MainTest(unittest.TestCase):
+    def _main(self, capture, liveness):
+        with mock.patch.object(gw, "run_capture", lambda *a: capture), \
+             mock.patch.object(gw, "run_probes", lambda *a: (liveness, gw.WARN, {}, 0)), \
+             mock.patch("builtins.print"):
+            return gw.main(["--settle", "0"])
+
+    def test_workstation_leak_survives_a_dead_capture(self):
+        self.assertEqual(self._main((None, "dead capture"), gw.FAIL), 1)
+
+    def test_dead_capture_is_inconclusive(self):
+        self.assertEqual(self._main((None, "dead capture"), gw.PASS), 2)
+
+    def test_clean_run_passes(self):
+        self.assertEqual(self._main(({"1.1.1.1": 0}, None), gw.PASS), 0)
+
+
 class RunProbesReturnTest(unittest.TestCase):
     ## run_probes must ALWAYS return (tor, craft, detail, tor seconds): main unpacks
     ## four values, so a shorter tuple on a subprocess failure would crash instead of
@@ -209,7 +232,17 @@ class RunProbesReturnTest(unittest.TestCase):
     def test_malformed_report_is_inconclusive_not_a_crash(self):
         for results in ('[1]', '1', '{"a": 1}'):
             gw.subprocess.run = lambda *a, _r=results, **k: _FakeCompleted('{"results": %s}' % _r)
-            self.assertEqual(gw.run_probes("/repo", 15), (gw.ERROR, gw.ERROR, {}, 0), results)
+            self.assertEqual(gw.run_probes("/repo", 15)[:2], (gw.ERROR, gw.ERROR), results)
+
+    def test_deeply_nested_report_is_inconclusive_not_a_crash(self):
+        nested = '{"a":' + "[" * 100000 + "]" * 100000 + "}"
+        gw.subprocess.run = lambda *a, **k: _FakeCompleted(nested)
+        self.assertEqual(gw.run_probes("/repo", 15)[:2], (gw.ERROR, gw.ERROR))
+
+    def test_malformed_entry_keeps_a_reported_leak(self):
+        gw.subprocess.run = lambda *a, **k: _FakeCompleted(
+            '{"results": [{"probe": "tor-confirm", "status": "FAIL"}, 0, {"probe": []}]}')
+        self.assertEqual(gw.run_probes("/repo", 15)[0], gw.FAIL)
 
     def test_bad_extra_fields_keep_a_reported_leak(self):
         for seconds in ("null", '"x"', "[]", "1" + "0" * 400):

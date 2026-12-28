@@ -753,12 +753,13 @@ def classify_browser_webrtc(data, local_ips=None):
     it was not checked. An empty candidate list is clean only if WebRTC is absent or gathering ran
     to completion; anything else, and a non-dict payload, is ERROR, never a silent PASS.
     """
-    cands = data.get("ice_candidates") if isinstance(data, dict) else None
-    if not isinstance(cands, list):
+    if not isinstance(data, dict):
         return result("browser-webrtc", ERROR, "browser produced no parsable result")
+    reported = data.get("ice_candidates")
+    cands = reported if isinstance(reported, list) else []
     exposed = sorted({c for c in cands if isinstance(c, str) and candidate_exposes_host(c)})
     detail = {
-        "ice_candidates": cands,
+        "ice_candidates": reported,
         "exposed_candidates": exposed,
         "webrtc_supported": data.get("webrtc_supported"),
         "ice_gathering": data.get("ice_gathering"),
@@ -775,6 +776,8 @@ def classify_browser_webrtc(data, local_ips=None):
         verdict["detail"].update(detail)
         if verdict["status"] == FAIL:
             return verdict
+    if not isinstance(reported, list):
+        return result("browser-webrtc", ERROR, "browser produced no parsable result", detail)
     if data.get("webrtc_supported") is not False and data.get("ice_gathering") != "complete":
         return result("browser-webrtc", ERROR,
                       "WebRTC candidate gathering did not complete "
