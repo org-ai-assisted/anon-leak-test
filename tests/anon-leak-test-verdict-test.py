@@ -256,7 +256,9 @@ class TargetValidationTest(unittest.TestCase):
 
     def test_udp_icmp_error_is_judged_by_its_sender(self):
         route = '[{"dst":"1.1.1.1","gateway":"10.152.152.10","dev":"eth0","prefsrc":"10.152.152.11"}]'
+        public_gateway = route.replace("10.152.152.10", "9.9.9.9")
         for sender, ip_output, status in (
+                ("9.9.9.9", public_gateway, alt.FAIL), ("192.168.1.1", "null", alt.ERROR),
                 ("10.152.152.10", route, alt.PASS), ("10.152.152.11", route, alt.PASS),
                 ("192.168.1.1", route, alt.FAIL), ("100.64.0.1", route, alt.FAIL),
                 ("1.1.1.1", route, alt.FAIL), (None, route, alt.ERROR),
@@ -266,7 +268,8 @@ class TargetValidationTest(unittest.TestCase):
                 data = b"" if sender is None else (
                     struct.pack("=IBBBBII", number, 2, 3, code, 0, 0, 0)
                     + struct.pack("=HH", socket.AF_INET, 0) + socket.inet_aton(sender) + bytes(8))
-                with mock.patch.object(alt.subprocess, "run", return_value=mock.Mock(stdout=ip_output)):
+                with mock.patch.object(alt.subprocess, "run", return_value=mock.Mock(stdout=ip_output)), \
+                        mock.patch.object(alt, "find_trusted_binary", return_value="/usr/bin/ip"):
                     res = self._udp_probe(recv=OSError(number, "rejected"),
                                           recvmsg=[(b"", [(socket.IPPROTO_IP, 11, data)], 0, None)])
                 self.assertEqual(res["status"], status, (sender, code, ip_output))

@@ -388,22 +388,25 @@ def icmp_error_sender(sock):
 
 
 def first_hop(target):
-    """(own address, gateway) of the IPv4 route to target; None for what `ip` does not tell."""
+    """(own address, gateway) of the route the NTP datagram to target takes; None for what
+    `ip` does not tell."""
     ip_bin = find_trusted_binary("ip", IP_CANDIDATES)
     if ip_bin is None:
         return None, None
     try:
-        completed = subprocess.run([ip_bin, "-json", "route", "get", target], capture_output=True,
-                                   text=True, errors="replace", timeout=10, check=True)
+        completed = subprocess.run([ip_bin, "-json", "route", "get", target,
+                                    "ipproto", "udp", "dport", "123"], capture_output=True, text=True,
+                                   errors="replace", timeout=10, check=True)
         route = json.loads(completed.stdout)[0]
         return route.get("prefsrc"), route.get("gateway")
-    except (subprocess.SubprocessError, OSError, ValueError, LookupError, AttributeError):
+    except (subprocess.SubprocessError, OSError, ValueError, LookupError, AttributeError, TypeError):
         return None, None
 
 
 def judge_udp_rejection(target, sender, reason):
     """The result for a sent datagram that an ICMP error from `sender` answered. Only this
-    machine and its gateway can reject it before it is past the gateway."""
+    machine and its gateway can reject it before it is past the gateway; a gateway with a
+    public address is on the internet already."""
     detail = {"target": target}
     if sender is None:
         return result("udp-clearnet", ERROR,
@@ -413,7 +416,7 @@ def judge_udp_rejection(target, sender, reason):
     if sender == own:
         return result("udp-clearnet", PASS, f"UDP to {target}:123 was rejected on this machine (no leak)",
                       {**detail, "blocked": True})
-    if sender == gateway:
+    if sender == gateway and not ipv4_is_public(sender):
         return result("udp-clearnet", PASS,
                       f"UDP to {target}:123 was rejected by the gateway {sender} (no leak)", detail)
     if gateway is None and not ipv4_is_public(sender):
@@ -421,7 +424,7 @@ def judge_udp_rejection(target, sender, reason):
                       f"UDP to {target}:123 was rejected by {sender}, but this machine's gateway is unknown",
                       detail)
     return result("udp-clearnet", FAIL,
-                  f"UDP to {target}:123 was rejected by {sender} -- the datagram got past the gateway, "
+                  f"UDP to {target}:123 was rejected by {sender} -- the datagram got out, "
                   "non-Tor UDP egress", detail)
 
 
