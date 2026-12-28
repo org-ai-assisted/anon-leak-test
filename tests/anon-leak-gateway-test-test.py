@@ -281,6 +281,15 @@ class RunProbesReturnTest(unittest.TestCase):
         self.assertEqual(verdict["status"], gw.PASS)
         self.assertIn("frag, udp-clearnet were blocked at the workstation", verdict["message"])
 
+    def test_blocked_must_be_a_json_true(self):
+        gw.subprocess.run = lambda *a, **k: _FakeCompleted(
+            '{"results": [{"probe": "gateway-craft", "status": "WARN"},'
+            ' {"probe": "icmp-clearnet", "status": "PASS"},'
+            ' {"probe": "udp-clearnet", "status": "PASS", "detail": {"blocked": "false"}},'
+            ' {"probe": "tor-confirm", "status": "PASS"}]}')
+        _tor, _craft, detail, _seconds = gw.run_probes("/repo", 15)
+        self.assertEqual(detail["ws_blocked"], [])
+
     def test_bad_extra_fields_keep_a_reported_leak(self):
         for seconds in ("null", '"x"', "[]", "1" + "0" * 400):
             gw.subprocess.run = lambda *a, _s=seconds, **k: _FakeCompleted(

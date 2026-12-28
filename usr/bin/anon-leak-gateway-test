@@ -221,7 +221,7 @@ def run_probes(repo, duration):
         detail = craft.get("detail", {})
         ws_blocked = [str(name) for name in detail.get("ws_blocked") or []]
         ## Blocked on the workstation, so the gateway never saw it.
-        if by_probe.get("udp-clearnet", {}).get("detail", {}).get("blocked"):
+        if by_probe.get("udp-clearnet", {}).get("detail", {}).get("blocked") is True:
             ws_blocked.append("udp-clearnet")
         notes = {"ws_blocked": ws_blocked, "ipv6_status": str(detail.get("ipv6_status") or "")}
     except (TypeError, AttributeError):

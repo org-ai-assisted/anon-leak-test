@@ -10,6 +10,7 @@
 ## the NTP request builder, the JSON extractor, and the probe dispatch/selection. No
 ## network, no subprocess -- safe on any host.
 
+import errno
 import importlib.machinery
 import importlib.util
 import os
@@ -237,6 +238,20 @@ class TorVerdictTest(unittest.TestCase):
 class TargetValidationTest(unittest.TestCase):
     ## A non-public target must be ERROR (probe never runs) -- these return before any
     ## socket/subprocess, so they are offline-safe.
+    def _udp_probe(self, **failures):
+        sock = mock.Mock(**{f"{call}.side_effect": exc for call, exc in failures.items()})
+        with mock.patch.object(alt.socket, "socket", return_value=sock):
+            return alt.probe_udp_clearnet("1.1.1.1")
+
+    def test_udp_blocked_only_if_not_sent(self):
+        for call in ("connect", "send"):
+            res = self._udp_probe(**{call: OSError(errno.EPERM, "blocked")})
+            self.assertEqual((res["status"], res["detail"].get("blocked")), (alt.PASS, True), call)
+        res = self._udp_probe(recv=OSError(errno.EHOSTUNREACH, "No route to host"))
+        self.assertEqual(res["status"], alt.PASS)
+        self.assertNotIn("blocked", res["detail"])
+        self.assertIn("rejected on the way", res["message"])
+
     def test_udp_rejects_non_public_target(self):
         for target in ("127.0.0.1", "10.0.0.1", "255.255.255.255", "not-an-ip"):
             self.assertEqual(alt.probe_udp_clearnet(target)["status"], alt.ERROR, target)
