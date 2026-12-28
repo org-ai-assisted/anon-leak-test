@@ -14,6 +14,8 @@ import errno
 import importlib.machinery
 import importlib.util
 import os
+import socket
+import struct
 import unittest
 from typing import Any
 from unittest import mock
@@ -247,10 +249,17 @@ class TargetValidationTest(unittest.TestCase):
         for call in ("connect", "send"):
             res = self._udp_probe(**{call: OSError(errno.EPERM, "blocked")})
             self.assertEqual((res["status"], res["detail"].get("blocked")), (alt.PASS, True), call)
-        res = self._udp_probe(recv=OSError(errno.EHOSTUNREACH, "No route to host"))
-        self.assertEqual(res["status"], alt.PASS)
-        self.assertNotIn("blocked", res["detail"])
-        self.assertIn("rejected on the way", res["message"])
+
+    def test_udp_icmp_error_is_judged_by_its_sender(self):
+        for sender, status in (("10.152.152.10", alt.PASS), ("9.9.9.9", alt.FAIL), (None, alt.ERROR)):
+            ## sock_extended_err: errno 113, origin ICMP, type 3, code 13; then sockaddr_in.
+            data = b"" if sender is None else (
+                struct.pack("=IBBBBII", errno.EHOSTUNREACH, 2, 3, 13, 0, 0, 0)
+                + struct.pack("=HH", socket.AF_INET, 0) + socket.inet_aton(sender) + bytes(8))
+            res = self._udp_probe(recv=OSError(errno.EHOSTUNREACH, "No route to host"),
+                                  recvmsg=[(b"", [(socket.IPPROTO_IP, 11, data)], 0, None)])
+            self.assertEqual(res["status"], status, sender)
+            self.assertNotIn("blocked", res["detail"])
 
     def test_udp_rejects_non_public_target(self):
         for target in ("127.0.0.1", "10.0.0.1", "255.255.255.255", "not-an-ip"):

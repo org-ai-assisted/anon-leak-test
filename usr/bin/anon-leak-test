@@ -367,6 +367,24 @@ def probe_icmp_clearnet(target):
                   detail)
 
 
+## linux/in.h; the socket module has no name for it.
+IP_RECVERR = 11
+
+
+def icmp_error_sender(sock):
+    """The IPv4 address that sent the ICMP error queued on the socket, or None."""
+    try:
+        _data, ancillary, _flags, _addr = sock.recvmsg(
+            512, 512, socket.MSG_ERRQUEUE | socket.MSG_DONTWAIT)
+    except OSError:
+        return None
+    for level, kind, data in ancillary:
+        ## struct sock_extended_err (16 bytes, origin at 4; 2 = ICMP), then the sender's sockaddr_in.
+        if (level, kind) == (socket.IPPROTO_IP, IP_RECVERR) and len(data) >= 24 and data[4] == 2:
+            return socket.inet_ntoa(data[20:24])
+    return None
+
+
 def probe_udp_clearnet(target):
     """PASS iff a direct UDP/NTP datagram to a clearnet server gets no reply.
 
@@ -374,8 +392,10 @@ def probe_udp_clearnet(target):
     target, so only that peer's datagrams are accepted (an unrelated local packet cannot
     forge a leak) and an ICMP port-unreachable surfaces as ConnectionRefusedError --
     itself proof the datagram reached the clearnet host (a leak). A failure to even open
-    the socket is ERROR (the probe did not run); a blocked send / no route, or a filter
-    rejecting the datagram on the way, is PASS (the isolation held); a reply or refusal is FAIL.
+    the socket is ERROR (the probe did not run); a blocked send / no route is PASS (the
+    isolation held); a reply or refusal is FAIL. Any other ICMP error is judged by its
+    sender: a public address is FAIL (the datagram got out), a local one PASS (a filter
+    such as the gateway), an unknown one ERROR.
     """
     if not ipv4_is_public(target):
         return result("udp-clearnet", ERROR,
@@ -387,6 +407,7 @@ def probe_udp_clearnet(target):
     sent = False
     try:
         sock.settimeout(3)
+        sock.setsockopt(socket.IPPROTO_IP, IP_RECVERR, 1)
         sock.connect((target, 123))
         sock.send(build_ntp_request())
         sent = True
@@ -400,10 +421,17 @@ def probe_udp_clearnet(target):
                       "clearnet host, non-Tor UDP egress", {"target": target})
     except OSError as exc:
         if sent:
-            ## A filter on the way, such as the gateway, rejected it.
-            return result("udp-clearnet", PASS,
-                          f"UDP to {target}:123 was sent but rejected on the way ({exc})",
-                          {"target": target})
+            sender = icmp_error_sender(sock)
+            if sender is None:
+                return result("udp-clearnet", ERROR,
+                              f"UDP to {target}:123 was sent, then failed for an unknown reason ({exc})",
+                              {"target": target})
+            escaped = ipv4_is_public(sender)
+            return result("udp-clearnet", FAIL if escaped else PASS,
+                          f"UDP to {target}:123 was rejected by {sender}"
+                          + (" -- the datagram got out, non-Tor UDP egress" if escaped
+                             else " before it got out (no leak)"),
+                          {"target": target, "rejected_by": sender})
         ## Send blocked / no route (EPERM, ENETUNREACH, ...): nothing escaped -> no leak.
         return result("udp-clearnet", PASS,
                       f"UDP to {target}:123 could not leave ({exc})",
