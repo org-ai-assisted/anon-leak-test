@@ -161,7 +161,8 @@ def run_capture(capture_seconds, targets):
     )
     try:
         completed = subprocess.run(
-            ["sys-leaktest-run", "exec", "--", "sh", "-c", remote],
+            ## sudo works only in the host PID scope.
+            ["sys-leaktest-run", "exec", "--pid-scope", "host", "--", "sh", "-c", remote],
             capture_output=True, text=True, errors="replace",
             timeout=capture_seconds + 60, check=False,
         )
@@ -187,7 +188,8 @@ def run_probes(repo, duration):
     packets were actually emitted (so their zero hits mean the gateway dropped them, not
     that they never fired). Anything else is ERROR (inconclusive). tor-confirm runs last and
     needs no capture, so its duration tells the caller when the emit phase was over."""
-    remote_cmd = ["run", "--workdir", repo, "--", "sudo", "./usr/bin/anon-leak-test",
+    ## sudo works only in the host PID scope.
+    remote_cmd = ["run", "--pid-scope", "host", "--workdir", repo, "--", "sudo", "./usr/bin/anon-leak-test",
                   "--probe", "tor-confirm", "--probe", "icmp-clearnet",
                   "--probe", "udp-clearnet", "--probe", "gateway-craft",
                   "--craft-src", CRAFT_SRC, "--json"]

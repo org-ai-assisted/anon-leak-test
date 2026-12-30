@@ -159,6 +159,18 @@ class RunCaptureDeadCaptureTest(unittest.TestCase):
         self.assertEqual(hits, {"1.1.1.1": 3})
 
 
+class SudoScopeTest(unittest.TestCase):
+    ## sudo is dead in the private PID scope, the default of the qube wrappers.
+    def test_commands_with_sudo_use_the_host_pid_scope(self):
+        for call in (lambda: gw.run_capture(15, ("1.1.1.1",)), lambda: gw.run_probes("/repo", 15)):
+            with mock.patch.object(gw.subprocess, "run", side_effect=OSError) as run:
+                call()
+            cmd = run.call_args.args[0]
+            options = cmd[:cmd.index("--")]
+            self.assertIn("sudo", " ".join(cmd))
+            self.assertEqual(options[options.index("--pid-scope") + 1], "host")
+
+
 class RunCaptureShellTest(unittest.TestCase):
     ## Runs the real remote snippet with stub sudo and tcpdump.
     def _capture(self, seconds, tcpdump_body):
