@@ -441,6 +441,23 @@ class CraftControlTest(unittest.TestCase):
         with mock.patch.object(gw.subprocess, "run", side_effect=OSError):
             self.assertIsNone(gw.gateway_ipv6_uplink())
 
+    def test_ipv6_uplink_unknown_without_qubesdb(self):
+        ## Runs the real remote script against a stand-in qubesdb-read.
+        real_run = subprocess.run
+        for body, expected in (("exit 1", None), ('[ "$1" = /type ] && echo AppVM', False),
+                               ("echo fd09::1", True)):
+            with tempfile.TemporaryDirectory() as bindir:
+                path = os.path.join(bindir, "qubesdb-read")
+                with open(path, "w", encoding="ascii") as handle:
+                    handle.write(f"#!/bin/sh\n{body}\n")
+                os.chmod(path, 0o700)
+                env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+
+                def _local(argv, _env=env, **kwargs):
+                    return real_run(argv[argv.index("--") + 1:], env=_env, **kwargs)
+                with mock.patch.object(gw.subprocess, "run", side_effect=_local):
+                    self.assertIs(gw.gateway_ipv6_uplink(), expected, body)
+
     def test_craft_warn_counts_as_emitted(self):
         ## gateway-craft reports WARN on a successful emit (its verdict is this capture).
         self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN)["status"], gw.PASS)
