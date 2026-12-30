@@ -210,6 +210,8 @@ class MainTest(unittest.TestCase):
     def _main(self, capture, liveness):
         with mock.patch.object(gw, "run_capture", lambda *a: capture), \
              mock.patch.object(gw, "run_probes", lambda *a: (liveness, gw.WARN, {}, 0)), \
+             mock.patch.object(gw, "gateway_ipv6_uplink", lambda: True), \
+             mock.patch.object(gw.subprocess, "run", side_effect=AssertionError("must stay offline")), \
              mock.patch("builtins.print"):
             return gw.main(["--settle", "0"])
 
