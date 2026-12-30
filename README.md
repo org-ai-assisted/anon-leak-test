@@ -94,7 +94,9 @@ confirmed working at the time; if connectivity could not be confirmed (e.g. the 
 was not routing) the result is `ERROR` (inconclusive), never a dead-link false pass.
 The same holds if a crafted packet could not be sent, or if the capture window
 (`--duration`) may have ended before the last one. A `PASS` says so when IPv6 was not
-tested because the workstation has no IPv6 route.
+tested because the workstation has no IPv6 route or the gateway has no IPv6 uplink. On
+Qubes the uplink needs `qvm-features sys-leaktest ipv6 1` in dom0, then a restart of
+sys-leaktest and of the qubes connected to it.
 
 sys-leaktest must be a functioning NetVM when tested -- boot it in **unrestricted admin
 mode** (a normal boot that keeps `ip_forward=1` and NetVM routing up), NOT sysmaint mode

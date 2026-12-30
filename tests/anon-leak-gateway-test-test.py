@@ -423,6 +423,24 @@ class CraftControlTest(unittest.TestCase):
         self.assertEqual(v["status"], gw.PASS)
         self.assertIn("IPv6 was not tested", v["message"])
 
+    def test_missing_ipv6_uplink_is_surfaced_in_pass_message(self):
+        emitted = {"ipv6_status": "emitted 9 v6 vector(s)"}
+        for uplink in (False, None):
+            v = gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN, emitted, ipv6_uplink=uplink)
+            self.assertEqual(v["status"], gw.PASS)
+            self.assertIn("IPv6 was not tested", v["message"], uplink)
+        v = gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN, emitted, ipv6_uplink=True)
+        self.assertNotIn("IPv6 was not tested", v["message"])
+
+    def test_ipv6_uplink_query(self):
+        for stdout, code, expected in (("GW6 fd09::1\nASKED\n", 0, True), ("GW6 \nASKED\n", 0, False),
+                                       ("", 0, None), ("GW6 fd09::1\nASKED\n", 1, None)):
+            done = subprocess.CompletedProcess([], code, stdout, "")
+            with mock.patch.object(gw.subprocess, "run", return_value=done):
+                self.assertIs(gw.gateway_ipv6_uplink(), expected, stdout)
+        with mock.patch.object(gw.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(gw.gateway_ipv6_uplink())
+
     def test_craft_warn_counts_as_emitted(self):
         ## gateway-craft reports WARN on a successful emit (its verdict is this capture).
         self.assertEqual(gw.gateway_result({"1.1.1.1": 0}, gw.PASS, gw.WARN)["status"], gw.PASS)

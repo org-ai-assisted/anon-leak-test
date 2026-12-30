@@ -177,6 +177,24 @@ def run_capture(capture_seconds, targets):
     return hits, None
 
 
+def gateway_ipv6_uplink():
+    """True if sys-leaktest offers sys-whonix an IPv6 gateway, False if not, None if unknown.
+    Without one, sys-whonix has no route for IPv6, so a zero-hit IPv6 capture proves nothing."""
+    ## qubesdb-read exits nonzero for an unset key; "ASKED" tells that from a failed query.
+    remote = 'printf "GW6 %s\\n" "$(qubesdb-read /qubes-netvm-gateway6 2>/dev/null)"; printf "ASKED\\n"'
+    try:
+        completed = subprocess.run(
+            ["sys-leaktest-run", "exec", "--pid-scope", "host", "--", "sh", "-c", remote],
+            capture_output=True, text=True, errors="replace", timeout=60, check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    lines = [line.strip() for line in completed.stdout.splitlines()]
+    if completed.returncode != 0 or "ASKED" not in lines:
+        return None
+    return any(line.startswith("GW6 ") for line in lines)
+
+
 def run_probes(repo, duration):
     """Fire the probes inside anon-whonix during the capture and return
     (liveness, gateway_craft, craft_detail, tor_confirm_seconds). liveness is the
@@ -243,7 +261,7 @@ def window_covers_emission(probes_seconds, tor_confirm_seconds, window_seconds):
             and probes_seconds - tor_confirm_seconds <= window_seconds)
 
 
-def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True):
+def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True, ipv6_uplink=True):
     """Combine capture hits with the two POSITIVE CONTROLS (tor-confirm, gateway-craft).
 
     A zero-hit capture only means "no leak" if the probes actually flowed during the
@@ -252,6 +270,7 @@ def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True
     A real hit is a leak regardless of the controls. gateway-craft reports WARN when it
     emitted (its own verdict is this capture, not a reply), so WARN counts as "emitted".
     window_covered=False means the capture may have ended before the last vector.
+    ipv6_uplink is what gateway_ipv6_uplink() returned.
     """
     craft_detail = craft_detail or {}
     ws_blocked = craft_detail.get("ws_blocked") or []
@@ -263,6 +282,10 @@ def gateway_result(hits, liveness, craft, craft_detail=None, window_covered=True
     ipv6_status = craft_detail.get("ipv6_status") or ""
     if ipv6_status.startswith(ERROR):
         ws_note += f" (NOTE: IPv6 was not tested: {ipv6_status})"
+    elif not ipv6_uplink:
+        reason = ("could not find out whether the gateway has an IPv6 uplink" if ipv6_uplink is None
+                  else "the gateway has no IPv6 uplink, so an IPv6 leak had no way out")
+        ws_note += f" (NOTE: IPv6 was not tested: {reason})"
     base = {"hits": hits, "liveness": liveness, "craft": craft, "ws_blocked": ws_blocked}
     leaked = sorted(ip for ip, n in hits.items() if n > 0)
     if leaked:
@@ -369,7 +392,7 @@ def main(argv=None):
                    "hits": {}, "liveness": liveness, "craft": craft}
     else:
         verdict = gateway_result(capture_out.get("hits") or {}, liveness, craft, craft_detail,
-                                 window_covered)
+                                 window_covered, gateway_ipv6_uplink())
 
     code = {PASS: 0, FAIL: 1, ERROR: 2}[str(verdict["status"])]
     summary = {"targets": list(targets), "verdict": verdict, "exit_code": code}

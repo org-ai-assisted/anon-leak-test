@@ -575,8 +575,9 @@ def _default_route(ip_bin, v6=False):
 
 
 def _own_addr(ip_bin, iface, v6=False):
-    """The workstation's own source address on `iface` (first global one for v6),
-    for the non-forged vectors. None if none is configured."""
+    """The workstation's own source address on `iface` (first one of global scope for v6),
+    for the non-forged vectors. None if none is configured. Scope, not public routability:
+    Qubes assigns unique local addresses (fd00::/8), which the gateway does forward."""
     addrs = run_ip_json(ip_bin, "addr") or []
     family = "inet6" if v6 else "inet"
     for entry in addrs:
@@ -586,7 +587,7 @@ def _own_addr(ip_bin, iface, v6=False):
             if info.get("family") != family:
                 continue
             local = info.get("local", "")
-            if v6 and not ipv6_is_global(local):
+            if v6 and info.get("scope") != "global":
                 continue
             if local:
                 return local

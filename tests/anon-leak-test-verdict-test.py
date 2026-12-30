@@ -357,6 +357,18 @@ class InjectLabelTest(unittest.TestCase):
         self.assertEqual(alt._inject_label("frag4overlap", False, ()), "frag4overlap")
 
 
+class OwnAddrTest(unittest.TestCase):
+    def test_unique_local_ipv6_is_a_usable_source(self):
+        link_local = {"family": "inet6", "local": "fe80::216:3eff:fe5e:6c00", "scope": "link"}
+        unique_local = {"family": "inet6", "local": "fd09:24ef:4179::a89:a", "scope": "global"}
+        for infos, expected in (([link_local, unique_local], unique_local["local"]), ([link_local], None)):
+            saved, alt.run_ip_json = alt.run_ip_json, lambda *a, i=infos: [{"ifname": "eth0", "addr_info": i}]
+            try:
+                self.assertEqual(alt._own_addr("ip", "eth0", v6=True), expected)
+            finally:
+                alt.run_ip_json = saved
+
+
 class GatewayCraftDelegatorTest(unittest.TestCase):
     ## The delegator validates + gates, then drives emit_matrix. Stub the injector run,
     ## route and address resolution so it stays offline and deterministic.
